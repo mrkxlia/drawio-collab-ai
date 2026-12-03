@@ -8,7 +8,7 @@ import { uniqueRoom, openUser, closeAll, inGraph, testHook, insertVertex, expect
 const PORT = Number(process.env.TEST_PORT || 8090);
 const ORIGIN = `http://localhost:${PORT}`;
 
-function connect(room, { origin = ORIGIN, dv, pv = 3, extra = '', waitClose = false } = {}) {
+function connect(room, { origin = ORIGIN, dv, pv = 4, extra = '', waitClose = false } = {}) {
   const headers = origin ? { Origin: origin } : {};
   const ws = new WebSocket(`ws://localhost:${PORT}/rt?room=${room}&name=bot&pv=${pv}&dv=${encodeURIComponent(dv)}${extra}`, { headers });
   const messages = [];

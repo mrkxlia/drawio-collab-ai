@@ -13,6 +13,7 @@
 
 const OP_TAIL = 500;          // ops kept for reconnect catch-up
 const RECENT_IDS = 2000;      // op ids remembered for de-duplication
+const CURSOR_BATCH_MS = 50;   // cursor positions are sent in batches
 const COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4',
   '#008080', '#9a6324', '#800000', '#808000', '#000075'];
 
@@ -99,6 +100,7 @@ export class Room {
 
   leave(sid) {
     if (!this.clients.delete(sid)) return;
+    if (this.cursorQueue) this.cursorQueue.delete(sid);
     this.broadcast({ t: 'leave', sid });
     this.broadcast({ t: 'peers', peers: this.peers() });
   }
@@ -224,6 +226,25 @@ export class Room {
       } catch (e) {
         this.log('history save failed', this.id, e.message);
       }
+    }
+  }
+
+  // Cursors are the bulk of the traffic (every user ~16/s). Only the latest
+  // position of each user is kept and everybody gets one batch per
+  // CURSOR_BATCH_MS: with 30 people that is 20 messages/s per browser
+  // instead of ~300, and far fewer sends for the server.
+  cursor(sid, pos) {
+    const c = this.clients.get(sid);
+    if (!c) return;
+    if (!this.cursorQueue) this.cursorQueue = new Map();
+    this.cursorQueue.set(sid, { sid, name: c.name, color: c.color, ...pos });
+    if (!this.cursorTimer) {
+      this.cursorTimer = setTimeout(() => {
+        this.cursorTimer = null;
+        const list = [...this.cursorQueue.values()];
+        this.cursorQueue.clear();
+        if (list.length) this.broadcast({ t: 'cursors', list });
+      }, CURSOR_BATCH_MS);
     }
   }
 

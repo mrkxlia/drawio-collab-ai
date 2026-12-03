@@ -104,7 +104,7 @@
     var outdated = false;     // server runs another draw.io build: reload needed
     var idle = false;         // disconnected because nobody used this tab
     var failures = 0;         // connection attempts that failed in a row
-    var PROTOCOL = 3;         // must match COLLAB_PROTOCOL in server.mjs
+    var PROTOCOL = 4;         // must match COLLAB_PROTOCOL in server.mjs
     var checkTimer = null;
 
     api.ui = ui;
@@ -650,7 +650,7 @@
             case 'ack': onAck(msg); break;
             case 'peers': api.peers = msg.peers; emit(); break;
             case 'leave': removeRemote(msg.sid); break;
-            case 'cursor': onCursor(msg); break;
+            case 'cursors': onCursors(msg.list); break;
             case 'sel': onSel(msg); break;
             case 'view': onView(msg); break;
             case 'history': post({ collab: 'history' }); break;
@@ -800,11 +800,25 @@
       });
     }
 
-    function onCursor(msg) {
-      var r = remote(msg);
-      if (msg.hide) { r.x = null; } else { r.page = msg.page; r.x = msg.x; r.y = msg.y; }
-      api.cursors[msg.sid] = { name: msg.name, page: msg.page, x: r.x, y: r.y };
-      placeCursor(r);
+    // A batch of the latest cursor positions (the server sends one every 50 ms);
+    // drawn once per animation frame.
+    var cursorFrame = null, dirty = {};
+    function onCursors(list) {
+      if (!Array.isArray(list)) return;
+      list.forEach(function (msg) {
+        if (!msg || msg.sid === mySid || typeof msg.sid !== 'string') return;
+        var r = remote(msg);
+        if (msg.hide) { r.x = null; } else { r.page = msg.page; r.x = msg.x; r.y = msg.y; }
+        api.cursors[msg.sid] = { name: msg.name, page: r.page, x: r.x, y: r.y };
+        dirty[msg.sid] = r;
+      });
+      if (!cursorFrame) {
+        cursorFrame = requestAnimationFrame(function () {
+          cursorFrame = null;
+          for (var sid in dirty) if (remotes[sid] === dirty[sid]) placeCursor(dirty[sid]);
+          dirty = {};
+        });
+      }
     }
 
     function onSel(msg) {

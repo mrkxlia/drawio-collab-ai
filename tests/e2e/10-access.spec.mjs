@@ -82,7 +82,7 @@ test('WebSocket and API refuse requests without a valid key; room creation needs
   const { room, links } = await createRoom(request);
   const dv = (await (await request.get(BASE + '/__test/state')).json()).drawio;
   const status = extra => new Promise(resolve => {
-    const ws = new WebSocket(`ws://localhost:${PORT}/rt?room=${room}&name=bot&pv=3&dv=${encodeURIComponent(dv)}${extra}`,
+    const ws = new WebSocket(`ws://localhost:${PORT}/rt?room=${room}&name=bot&pv=4&dv=${encodeURIComponent(dv)}${extra}`,
       { headers: { Origin: BASE } });
     ws.on('unexpected-response', (req, res) => resolve(res.statusCode));
     ws.on('open', () => { ws.close(); resolve(101); });

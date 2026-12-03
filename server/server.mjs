@@ -29,7 +29,7 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => 
 const CSP_IMG_EXTRA = process.env.CSP_IMG_SRC || '';
 
 // Wire protocol of collab-client.js <-> this server. Bump on incompatible changes.
-export const COLLAB_PROTOCOL = 3;
+export const COLLAB_PROTOCOL = 4;
 // Version of the draw.io build being served. Clients running another build
 // (e.g. a tab opened before an upgrade) are refused: patch semantics change
 // between draw.io releases and mixed clients can corrupt the shared state
@@ -352,7 +352,7 @@ async function onConnection(ws, roomId, id, url, role) {
       case 'snapshot': room.snapshotFrom(sid, msg); break;
       case 'check': room.check(sid, msg); break;
       case 'cursor':
-        room.relay(sid, msg.hide ? { t: 'cursor', hide: true } : { t: 'cursor', page: msg.page, x: msg.x, y: msg.y });
+        room.cursor(sid, msg.hide ? { hide: true } : { page: msg.page, x: msg.x, y: msg.y });
         break;
       case 'sel':
         room.relay(sid, { t: 'sel', page: msg.page, ids: msg.ids });
