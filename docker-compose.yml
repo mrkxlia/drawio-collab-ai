@@ -1,0 +1,13 @@
+services:
+  drawio-collab:
+    build:
+      context: .
+      args:
+        DRAWIO_VERSION: v32.7.7
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    # STORAGE=graph と GRAPH_* を設定すると SharePoint に保存（未検証）
+    # TRUST_ALB_HEADERS=1 / AWS_REGION / ALB_ARN で ALB+Cognito の認証結果を使用

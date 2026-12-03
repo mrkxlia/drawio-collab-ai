@@ -1,0 +1,352 @@
+// Single process: serves the draw.io web app, the room pages and the /rt WebSocket.
+import http from 'node:http';
+import { promises as fs, readFileSync } from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { Room } from './rooms.mjs';
+import { createStorage, assertRoomId } from './storage.mjs';
+import { validateMessage, RateLimiter } from './validate.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PORT = Number(process.env.PORT || 8080);
+const HOST = process.env.HOST || '0.0.0.0';
+const DRAWIO_DIR = path.resolve(ROOT, process.env.DRAWIO_DIR || 'drawio-webapp');
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const DATA_DIR = path.resolve(ROOT, process.env.DATA_DIR || 'data');
+const TEST_HOOKS = process.env.COLLAB_TEST_HOOKS === '1';
+const TRUST_ALB = process.env.TRUST_ALB_HEADERS === '1';
+const MAX_MSG = 8 * 1024 * 1024;
+const MAX_CLIENTS = Number(process.env.MAX_CLIENTS_PER_ROOM || 50);
+// Origins allowed to open the WebSocket. Empty = same host as the request.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
+// Extra image sources allowed by the CSP, e.g. "https://intranet.example.com"
+const CSP_IMG_EXTRA = process.env.CSP_IMG_SRC || '';
+
+// Wire protocol of collab-client.js <-> this server. Bump on incompatible changes.
+export const COLLAB_PROTOCOL = 2;
+// Version of the draw.io build being served. Clients running another build
+// (e.g. a tab opened before an upgrade) are refused: patch semantics change
+// between draw.io releases and mixed clients can corrupt the shared state
+// (draw.io's own realtime does the same with DrawioFileSync.PROTOCOL).
+const DRAWIO_VERSION = (() => {
+  try {
+    const m = /EditorUi\.VERSION="([^"]+)"/.exec(readFileSync(path.join(DRAWIO_DIR, 'js/app.min.js'), 'latin1'));
+    return m ? m[1] : null;
+  } catch { return null; }
+})();
+
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+const storage = createStorage(process.env, DATA_DIR);
+const rooms = new Map();
+let refuseUntil = 0; // test hook: simulate an outage
+
+function getRoom(id) {
+  let r = rooms.get(id);
+  if (!r) {
+    r = new Room(id, storage, log);
+    rooms.set(id, r);
+  }
+  return r;
+}
+
+// ---------- identity ----------
+// Behind an AWS ALB with an "authenticate-cognito" (or OIDC) rule, the ALB adds
+// x-amzn-oidc-data: a JWT signed by the ALB (ES256, base64url with padding).
+// AWS: verify the signature and the signer (ALB ARN) before using any claim.
+const albKeys = new Map();
+const b64url = s => Buffer.from(s, 'base64url');
+async function albIdentity(req) {
+  const jwt = req.headers['x-amzn-oidc-data'];
+  if (!jwt) return null;
+  const [h, p, s] = String(jwt).split('.');
+  if (!h || !p || !s) return null;
+  const header = JSON.parse(b64url(h).toString());
+  if (header.alg !== 'ES256' || header.signer !== process.env.ALB_ARN) return null;
+  if (!/^[A-Za-z0-9-]{1,128}$/.test(String(header.kid))) return null;
+  let pem = albKeys.get(header.kid);
+  if (!pem) {
+    const res = await fetch(`https://public-keys.auth.elb.${process.env.AWS_REGION}.amazonaws.com/${header.kid}`);
+    if (!res.ok) return null;
+    pem = await res.text();
+    albKeys.set(header.kid, pem);
+  }
+  // the signature covers the header and payload exactly as received
+  const ok = crypto.verify('sha256', Buffer.from(h + '.' + p),
+    { key: pem, dsaEncoding: 'ieee-p1363' }, b64url(s));
+  if (!ok) return null;
+  const claims = JSON.parse(b64url(p).toString());
+  if (!claims.exp || claims.exp * 1000 < Date.now()) return null;
+  return { sub: claims.sub, name: claims.name || claims.email || claims.preferred_username || claims.sub };
+}
+
+async function identify(req, url) {
+  if (TRUST_ALB) {
+    return await albIdentity(req).catch(() => null); // null = reject
+  }
+  // PoC fallback: self-declared name (no authentication)
+  const name = (url.searchParams.get('name') || 'guest').slice(0, 40);
+  return { name };
+}
+
+if (TRUST_ALB && (!process.env.ALB_ARN || !process.env.AWS_REGION)) {
+  console.error('TRUST_ALB_HEADERS=1 needs ALB_ARN and AWS_REGION');
+  process.exit(1);
+}
+
+// Cross-Site WebSocket Hijacking: browsers send cookies (e.g. the ALB session
+// cookie, SameSite=None) with a WebSocket opened by any site, so the Origin
+// must be checked. A missing Origin (non-browser client) is refused too.
+function originAllowed(req) {
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  if (ALLOWED_ORIGINS.length) return ALLOWED_ORIGINS.includes(origin);
+  try { return new URL(origin).host === req.headers.host; } catch { return false; }
+}
+
+// ---------- static files ----------
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png',
+  '.gif': 'image/gif', '.jpg': 'image/jpeg', '.ico': 'image/x-icon',
+  '.xml': 'application/xml', '.txt': 'text/plain; charset=utf-8',
+  '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.wasm': 'application/wasm',
+};
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg', '.xml', '.txt']);
+const gzip = promisify(zlib.gzip);
+const gzCache = new Map(); // file -> { key, buf }
+
+// Content-Security-Policy for every HTML page. draw.io's own production policy
+// (Devel.js) without the cloud integrations: scripts only from this origin,
+// no external connections, images only from here unless CSP_IMG_SRC adds hosts.
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  `img-src 'self' data: blob: ${CSP_IMG_EXTRA}`.trim(),
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "frame-src 'self'",
+  "worker-src 'self' blob:",
+  "frame-ancestors 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join('; ');
+
+async function sendFile(req, res, file, { cache = 'no-cache', headers = {} } = {}) {
+  try {
+    const st = await fs.stat(file);
+    if (!st.isFile()) throw new Error('not file');
+    const ext = path.extname(file).toLowerCase();
+    // draw.io keeps the same bundle file names across releases: browsers must
+    // revalidate, or users keep running an old build after an upgrade.
+    const etag = `W/"${st.size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"`;
+    const h = {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': cache,
+      ETag: etag,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'same-origin',
+      ...(ext === '.html' ? { 'Content-Security-Policy': CSP } : {}),
+      ...headers,
+    };
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, h);
+      return res.end();
+    }
+    let body;
+    if (COMPRESSIBLE.has(ext) && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+      let c = gzCache.get(file);
+      if (!c || c.key !== etag) {
+        c = { key: etag, buf: await gzip(await fs.readFile(file), { level: 6 }) };
+        gzCache.set(file, c);
+      }
+      body = c.buf;
+      h['Content-Encoding'] = 'gzip';
+      h.Vary = 'Accept-Encoding';
+    } else {
+      body = await fs.readFile(file);
+    }
+    h['Content-Length'] = body.length;
+    res.writeHead(200, h);
+    res.end(req.method === 'HEAD' ? undefined : body);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('not found');
+  }
+}
+
+function safeJoin(base, rel) {
+  const p = path.normalize(path.join(base, rel));
+  return p.startsWith(base + path.sep) || p === base ? p : null;
+}
+
+const OVERRIDES = {
+  '/drawio/js/PreConfig.js': 'PreConfig.js',
+  '/drawio/js/PostConfig.js': 'PostConfig.js',
+};
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  let p;
+  try { p = decodeURIComponent(url.pathname); } catch { res.writeHead(400); return res.end(); }
+
+  if (TEST_HOOKS && p.startsWith('/__test/')) return testHook(p, url, res);
+
+  if (p === '/') return sendFile(req, res, path.join(PUBLIC_DIR, 'index.html'));
+  if (/^\/r\/[A-Za-z0-9_-]{1,64}$/.test(p)) return sendFile(req, res, path.join(PUBLIC_DIR, 'room.html'));
+  if (p === '/healthz') { res.writeHead(200); return res.end('ok'); }
+  if (p === '/api/me') {
+    const id = await identify(req, url);
+    res.writeHead(id ? 200 : 401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify(id ? { name: id.name } : {}));
+  }
+  if (p.startsWith('/collab/')) {
+    const f = safeJoin(PUBLIC_DIR, p.slice('/collab/'.length));
+    return sendFile(req, res, f || '');
+  }
+  if (OVERRIDES[p]) return sendFile(req, res, path.join(PUBLIC_DIR, OVERRIDES[p]));
+  if (p.startsWith('/drawio/')) {
+    const f = safeJoin(DRAWIO_DIR, p.slice('/drawio/'.length) || 'index.html');
+    return sendFile(req, res, f || '');
+  }
+  res.writeHead(404); res.end('not found');
+});
+
+// ---------- WebSocket ----------
+const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MSG });
+
+function reject(socket, status, text) {
+  socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  socket.destroy();
+}
+
+server.on('upgrade', async (req, socket, head) => {
+  const url = new URL(req.url, 'http://x');
+  if (url.pathname !== '/rt' || Date.now() < refuseUntil) return reject(socket, 503, 'Service Unavailable');
+  if (!originAllowed(req)) {
+    log('reject /rt origin=' + (req.headers.origin || '-'));
+    return reject(socket, 403, 'Forbidden');
+  }
+  let roomId;
+  try { roomId = assertRoomId(url.searchParams.get('room') || ''); } catch { return reject(socket, 400, 'Bad Request'); }
+  const id = await identify(req, url);
+  if (!id) return reject(socket, 401, 'Unauthorized');
+  wss.handleUpgrade(req, socket, head, ws => onConnection(ws, roomId, id, url));
+});
+
+async function onConnection(ws, roomId, id, url) {
+  // A tab still running another draw.io build or client protocol must reload.
+  const dv = url.searchParams.get('dv');
+  const pv = Number(url.searchParams.get('pv'));
+  if (pv !== COLLAB_PROTOCOL || (DRAWIO_VERSION && dv !== DRAWIO_VERSION)) {
+    ws.send(JSON.stringify({ t: 'outdated', drawio: DRAWIO_VERSION, protocol: COLLAB_PROTOCOL }));
+    ws.close(4001, 'outdated client');
+    log('reject outdated client', roomId, 'dv=' + dv, 'pv=' + pv);
+    return;
+  }
+  // Listen right away: messages arriving while the room loads from storage
+  // would otherwise be dropped by the ws library. They are handled after join.
+  const early = [];
+  let handle = null;
+  ws.on('message', data => (handle ? handle(data) : early.push(data)));
+  const room = getRoom(roomId);
+  await room.ready;
+  if (ws.readyState !== 1) return; // closed while loading
+  if (room.clients.size >= MAX_CLIENTS) {
+    ws.close(1013, 'room full');
+    return;
+  }
+  const sid = crypto.randomUUID().slice(0, 8);
+  const since = url.searchParams.has('since') ? Number(url.searchParams.get('since')) : null;
+  // view=1: read-only connection (the server ignores its edits). With real
+  // authentication, the role should come from the room's access list instead.
+  const viewer = url.searchParams.get('view') === '1';
+  room.join(sid, ws, id.name, since, viewer);
+  log('join', roomId, sid, id.name, 'clients=' + room.clients.size);
+
+  const limiter = new RateLimiter();
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  handle = data => {
+    if (!limiter.take()) {
+      log('rate limit', roomId, sid);
+      ws.close(1008, 'rate limit');
+      return;
+    }
+    let msg;
+    try { msg = JSON.parse(data); } catch { return; }
+    if (!validateMessage(msg)) {
+      room.invalid = (room.invalid || 0) + 1;
+      return;
+    }
+    switch (msg.t) {
+      case 'op': room.op(sid, msg); break;
+      case 'snapshot': room.snapshotFrom(sid, msg); break;
+      case 'check': room.check(sid, msg); break;
+      case 'cursor':
+        room.relay(sid, msg.hide ? { t: 'cursor', hide: true } : { t: 'cursor', page: msg.page, x: msg.x, y: msg.y });
+        break;
+      case 'sel':
+        room.relay(sid, { t: 'sel', page: msg.page, ids: msg.ids });
+        break;
+    }
+  };
+  early.splice(0).forEach(handle);
+  ws.on('close', () => {
+    room.leave(sid);
+    log('leave', roomId, sid, 'clients=' + room.clients.size);
+    if (room.clients.size === 0) {
+      room.flush();
+      // keep the room (and its op tail) for a while for reconnects
+      setTimeout(() => { if (room.clients.size === 0) rooms.delete(roomId); }, 10 * 60 * 1000).unref();
+    }
+  });
+}
+
+// Drops dead connections so presence stays accurate. 15 s is well under the
+// 60 s default idle timeout of an AWS ALB.
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, 15000).unref();
+
+// ---------- test hooks (COLLAB_TEST_HOOKS=1 only) ----------
+function testHook(p, url, res) {
+  const room = rooms.get(url.searchParams.get('room') || '');
+  if (p === '/__test/drop') {
+    // close every socket of the room and refuse reconnects for ms
+    refuseUntil = Date.now() + Number(url.searchParams.get('ms') || 0);
+    if (room) for (const c of room.clients.values()) c.ws.terminate();
+  } else if (p === '/__test/state') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(room ? { seq: room.seq, snapshotSeq: room.snapshot.seq,
+      ops: room.ops.length, clients: room.clients.size, mismatches: room.mismatches || 0,
+      invalid: room.invalid || 0, drawio: DRAWIO_VERSION } : { drawio: DRAWIO_VERSION }));
+  } else if (p === '/__test/flush') {
+    return Promise.all([...rooms.values()].map(r => r.flush())).then(() => { res.writeHead(200); res.end('ok'); });
+  } else if (p === '/__test/reset') {
+    // forget in-memory rooms (simulates a server restart; storage is kept)
+    for (const r of rooms.values()) for (const c of r.clients.values()) c.ws.terminate();
+    rooms.clear();
+  }
+  res.writeHead(200); res.end('ok');
+}
+
+async function shutdown() {
+  log('shutting down');
+  await Promise.all([...rooms.values()].map(r => r.flush()));
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+server.listen(PORT, HOST, () => log(`listening on http://${HOST}:${PORT}  drawio=${DRAWIO_VERSION} (${DRAWIO_DIR})`));

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>draw.io 共同編集</title>
+<style>
+  body { font: 15px system-ui, sans-serif; max-width: 480px; margin: 80px auto; padding: 0 16px; }
+  label { display: block; margin: 12px 0 4px; }
+  input { width: 100%; padding: 8px; font: inherit; box-sizing: border-box; }
+  button { margin-top: 16px; padding: 8px 16px; font: inherit; }
+</style>
+</head>
+<body>
+<h1>draw.io 共同編集</h1>
+<form id="f">
+  <label for="room">ルーム名（英数字・-・_）</label>
+  <input id="room" required pattern="[A-Za-z0-9_\-]{1,64}" value="demo">
+  <label for="name">表示名</label>
+  <input id="name" required>
+  <button>開く</button>
+</form>
+<script src="/collab/lobby.js"></script>
+</body>
+</html>

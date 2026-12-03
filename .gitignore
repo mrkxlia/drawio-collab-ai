@@ -1,0 +1,7 @@
+node_modules/
+drawio-webapp/
+.drawio-src/
+data/
+test-data/
+test-results/
+test-report/
