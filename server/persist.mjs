@@ -85,7 +85,7 @@ export class History {
     this.dir = path.join(dir, 'history');
     this.intervalMs = Number(env.HISTORY_INTERVAL_SEC ?? 300) * 1000;
     this.maxAuto = Number(env.HISTORY_MAX_AUTO || 200);
-    this.last = new Map(); // room -> time of the last automatic version
+    this.last = new Map(); // room -> { time, seq } of the last automatic version
   }
   roomDir(id) { return path.join(this.dir, assertRoomId(id)); }
 
@@ -125,21 +125,24 @@ export class History {
     const name = History.fileName(now, seq, label);
     await fs.writeFile(path.join(dir, name), xml, 'utf8');
     if (!label) {
-      this.last.set(id, now);
+      this.last.set(id, { time: now, seq });
       await this.thin(id, now);
     }
     return History.parse(name);
   }
 
-  // Called on every diagram save: keeps an automatic version if enough time passed.
+  // Called on every diagram save: keeps an automatic version if the diagram
+  // changed since the last one and enough time passed (force: when the room
+  // empties or the server stops, the interval does not apply).
   async maybeAuto(id, seq, xml, force = false) {
     const now = Date.now();
     if (!this.last.has(id)) {
       const latest = (await this.list(id)).find(v => !v.label);
-      this.last.set(id, latest ? latest.time : 0);
-      if (latest && latest.seq === seq) return null;
+      this.last.set(id, latest ? { time: latest.time, seq: latest.seq } : { time: 0, seq: -1 });
     }
-    if (!force && now - this.last.get(id) < this.intervalMs) return null;
+    const last = this.last.get(id);
+    if (last.seq === seq) return null; // unchanged
+    if (!force && now - last.time < this.intervalMs) return null;
     return this.save(id, seq, xml, null, now);
   }
 

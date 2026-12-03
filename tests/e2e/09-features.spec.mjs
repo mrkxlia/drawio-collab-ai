@@ -273,3 +273,20 @@ test('following another user shows what they look at, across pages', async ({ br
   await expect(A.page.locator('#peers .peer.following')).toHaveCount(0);
   await closeAll([A, B]);
 });
+
+test('automatic versions are not repeated when nothing changed (room empties, server restarts)', async () => {
+  const { History } = await import('../../server/persist.mjs');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const dir = await mkdtemp((await import('node:os')).tmpdir() + '/hist-');
+  try {
+    const h = new History(dir, { HISTORY_INTERVAL_SEC: '0' });
+    expect(await h.maybeAuto('r1', 3, '<x/>', true)).not.toBeNull();
+    expect(await h.maybeAuto('r1', 3, '<x/>', true)).toBeNull();   // room emptied again
+    const restarted = new History(dir, { HISTORY_INTERVAL_SEC: '0' });
+    expect(await restarted.maybeAuto('r1', 3, '<x/>', true)).toBeNull(); // shutdown/restart
+    expect(await restarted.maybeAuto('r1', 4, '<y/>', true)).not.toBeNull();
+    expect((await restarted.list('r1')).map(v => v.seq)).toEqual([4, 3]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

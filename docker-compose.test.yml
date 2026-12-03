@@ -20,15 +20,16 @@ services:
     volumes:
       - test-data:/data
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8090/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]
       interval: 2s
       retries: 30
   link:
-    build:
-      context: .
-      args:
-        DRAWIO_VERSION: v32.7.7
+    # same image, built by "open"
     image: drawio-collab:test
+    pull_policy: never
+    depends_on:
+      open:
+        condition: service_healthy
     ports:
       - "8092:8092"
     environment:
@@ -39,7 +40,7 @@ services:
     volumes:
       - test-data-link:/data
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8092/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8092/healthz"]
       interval: 2s
       retries: 30
 volumes:
