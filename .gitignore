@@ -3,5 +3,6 @@ drawio-webapp/
 .drawio-src/
 data/
 test-data/
+test-data-link/
 test-results/
 test-report/

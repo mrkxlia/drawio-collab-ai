@@ -21,7 +21,7 @@ test('concurrent page moves, renames and deletes converge', async ({ browser }) 
     inGraph(B, ui => ui.movePage(1, 3)),
   ]);
   const doc = await expectConverged([A, B]);
-  expect(JSON.parse(doc).length).toBe(4);
+  expect(JSON.parse(doc).pages.length).toBe(4);
   await closeAll([A, B]);
 });
 
@@ -39,7 +39,7 @@ test('child added to a container that another user deletes at the same time', as
   ]);
   const doc = await expectConverged([A, B]);
   for (const u of [A, B]) expect(u.errors).toEqual([]);
-  console.log('container case cells:', JSON.parse(doc)[0].cells.length - 2);
+  console.log('container case cells:', JSON.parse(doc).pages[0].cells.length - 2);
   await closeAll([A, B]);
 });
 

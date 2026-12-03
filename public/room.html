@@ -4,29 +4,42 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>draw.io 共同編集</title>
-<style>
-  html, body { margin: 0; height: 100%; font: 13px system-ui, sans-serif; }
-  body { display: flex; flex-direction: column; }
-  header { display: flex; align-items: center; gap: 12px; padding: 6px 12px;
-           border-bottom: 1px solid #ddd; background: #fafafa; }
-  #room { font-weight: 600; }
-  #state { padding: 2px 8px; border-radius: 10px; background: #eee; }
-  #state[data-s="online"] { background: #d4f5dc; color: #11632a; }
-  #state[data-s="offline"], #state[data-s="reconnecting"], #state[data-s="outdated"] { background: #fde2e1; color: #8a1c14; }
-  #peers { display: flex; gap: 6px; flex: 1; }
-  .peer { padding: 2px 8px; border-radius: 10px; color: #fff; }
-  button { font: inherit; }
-  iframe { flex: 1; border: 0; width: 100%; }
-</style>
+<link rel="stylesheet" href="/collab/app.css">
 </head>
-<body>
+<body class="room">
 <header>
+  <a href="/" class="home" title="トップへ">◆</a>
   <span id="room"></span>
   <span id="state" data-s="loading">読み込み中</span>
-  <span id="peers"></span>
-  <button id="export">.drawio をダウンロード</button>
+  <span id="peers" aria-label="参加者"></span>
+  <button id="share" type="button" hidden>共有</button>
+  <button id="historyBtn" type="button" aria-expanded="false">履歴</button>
+  <button id="export" type="button">.drawio をダウンロード</button>
 </header>
-<iframe id="editor" title="draw.io"></iframe>
+<main>
+  <iframe id="editor" title="draw.io"></iframe>
+  <aside id="history" hidden aria-label="版の履歴">
+    <div class="panel-head">
+      <strong>版の履歴</strong>
+      <button id="historyClose" type="button" aria-label="閉じる">×</button>
+    </div>
+    <form id="versionForm" hidden>
+      <input id="versionLabel" maxlength="60" placeholder="版の名前（例: レビュー前）" required>
+      <button type="submit">今の状態を保存</button>
+    </form>
+    <p class="hint">自動の版は変更中に一定間隔で保存されます。名前を付けた版は消えません。</p>
+    <ol id="versions"></ol>
+  </aside>
+</main>
+<dialog id="shareDialog">
+  <form method="dialog">
+    <h2>共有</h2>
+    <div id="shareLinks"></div>
+    <p class="hint" id="shareHint"></p>
+    <button value="close">閉じる</button>
+  </form>
+</dialog>
+<div id="toasts" role="status" aria-live="polite"></div>
 <script src="/collab/room.js"></script>
 </body>
 </html>

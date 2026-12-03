@@ -1,0 +1,10 @@
+node_modules
+drawio-webapp
+.drawio-src
+.git
+data
+test-data
+test-data-link
+test-results
+test-report
+tests

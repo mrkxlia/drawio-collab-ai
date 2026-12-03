@@ -20,6 +20,41 @@ export async function openUser(browser, room, name, { view = false, waitOnline =
   return { name, context, page, frame, errors };
 }
 
+// Opens an arbitrary room URL (e.g. a capability link with ?k=...).
+export async function openUrl(browser, url, name, { waitOnline = true } = {}) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const u = new URL(url); // absolute URL
+  u.searchParams.set('name', name);
+  await page.goto(u.href);
+  const frame = await (await page.waitForSelector('iframe#editor')).contentFrame();
+  await frame.waitForFunction(() => window.__collab && window.__collab.ui, null, { timeout: 60_000 });
+  if (waitOnline) {
+    await frame.waitForFunction(() => window.__collab.state === 'online', null, { timeout: 60_000 });
+  }
+  return { name, context, page, frame, errors };
+}
+
+// Holds back everything the user's browser sends over the WebSocket (as if
+// its messages were slow), until released. Receiving still works.
+export function holdSends(u, on) {
+  return u.frame.evaluate(hold => {
+    if (!window.__holdInstalled) {
+      window.__holdInstalled = true;
+      window.__held = [];
+      const orig = WebSocket.prototype.send;
+      WebSocket.prototype.__origSend = orig;
+      WebSocket.prototype.send = function (d) {
+        if (window.__holding) window.__held.push([this, d]); else orig.call(this, d);
+      };
+    }
+    window.__holding = hold;
+    if (!hold) window.__held.splice(0).forEach(([ws, d]) => { if (ws.readyState === 1) ws.__origSend(d); });
+  }, on);
+}
+
 export async function closeAll(users) {
   for (const u of users) await u.context.close();
 }
@@ -50,7 +85,7 @@ export async function expectConverged(users, timeout = 20_000) {
     }, { timeout, intervals: [200, 300, 500] }).toBe(true);
   } catch (e) {
     // Print what differs, to make failures diagnosable.
-    const docs = states.map(s => JSON.parse(s.c));
+    const docs = states.map(s => JSON.parse(s.c).pages);
     users.forEach((u, i) => {
       const s = states[i];
       console.log(`[${u.name}] state=${s.s} pending=${s.p} seq=${s.seq} pages=${docs[i].map(p => p.id + ':' + p.cells.length).join(',')}`);

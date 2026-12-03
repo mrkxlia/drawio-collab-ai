@@ -8,7 +8,7 @@ import { uniqueRoom, openUser, closeAll, inGraph, testHook, insertVertex, expect
 const PORT = Number(process.env.TEST_PORT || 8090);
 const ORIGIN = `http://localhost:${PORT}`;
 
-function connect(room, { origin = ORIGIN, dv, pv = 2, extra = '', waitClose = false } = {}) {
+function connect(room, { origin = ORIGIN, dv, pv = 3, extra = '', waitClose = false } = {}) {
   const headers = origin ? { Origin: origin } : {};
   const ws = new WebSocket(`ws://localhost:${PORT}/rt?room=${room}&name=bot&pv=${pv}&dv=${encodeURIComponent(dv)}${extra}`, { headers });
   const messages = [];
@@ -53,9 +53,12 @@ test('malformed messages are ignored and floods are cut off', async ({ request }
   c.ws.send(JSON.stringify({ t: 'sel', page: 'p', ids: Array.from({ length: 2000 }, (_, i) => 'c' + i) }));
   c.ws.send(JSON.stringify({ t: 'cursor', page: 'p', x: 'NaN', y: 1 }));
   c.ws.send(JSON.stringify({ t: 'whatever' }));
+  c.ws.send(JSON.stringify({ t: 'view', page: 'p', x: 0, y: 0, w: 0, h: 10 }));
+  c.ws.send(JSON.stringify({ t: 'op', id: 'y', diff: {}, sb: 'not an object' }));
+  c.ws.send(JSON.stringify({ t: 'snapshot', seq: 0, xml: '<mxfile/>', label: 'x'.repeat(61) }));
   await new Promise(r => setTimeout(r, 300));
   const st = await testHook(request, `/__test/state?room=${room}`);
-  expect(st.invalid).toBe(4);
+  expect(st.invalid).toBe(7);
   expect(st.seq).toBe(0);
 
   const closed = new Promise(resolve => c.ws.on('close', code => resolve(code)));

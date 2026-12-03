@@ -5,7 +5,7 @@ import path from 'node:path';
 const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 export function assertRoomId(id) {
-  if (!SAFE_ID.test(id)) throw new Error('invalid room id');
+  if (typeof id !== 'string' || !SAFE_ID.test(id)) throw new Error('invalid room id');
   return id;
 }
 

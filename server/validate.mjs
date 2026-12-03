@@ -13,9 +13,15 @@ export function validateMessage(m) {
   if (!isPlainObject(m) || typeof m.t !== 'string') return false;
   switch (m.t) {
     case 'op':
-      return isStr(m.id, 100) && isPlainObject(m.diff);
+      // sb: base styles of the cells whose style the op changes (style merge)
+      return isStr(m.id, 100) && isPlainObject(m.diff) && (m.sb === undefined || isPlainObject(m.sb));
     case 'snapshot':
-      return Number.isInteger(m.seq) && typeof m.xml === 'string';
+      return Number.isInteger(m.seq) && typeof m.xml === 'string' &&
+        (m.label === undefined || isStr(m.label, 60));
+    case 'view':
+      // visible area of a user, for "follow"
+      return isStr(m.page, MAX_ID) && isNum(m.x) && isNum(m.y) && isNum(m.w) && isNum(m.h) &&
+        m.w > 0 && m.h > 0;
     case 'check':
       return Number.isInteger(m.seq) && isStr(m.h, 32);
     case 'cursor':

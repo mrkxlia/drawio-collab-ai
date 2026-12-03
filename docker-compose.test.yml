@@ -1,0 +1,47 @@
+# E2E tests against the Docker image:
+#   docker compose -f docker-compose.test.yml up -d --build --wait
+#   E2E_EXTERNAL=1 npm test
+#   docker compose -f docker-compose.test.yml down -v
+# Same settings as the servers that playwright.config.mjs starts itself.
+services:
+  open:
+    build:
+      context: .
+      args:
+        DRAWIO_VERSION: v32.7.7
+    image: drawio-collab:test
+    ports:
+      - "8090:8090"
+    environment:
+      PORT: "8090"
+      COLLAB_TEST_HOOKS: "1"
+      MAX_CLIENTS_PER_ROOM: "20"
+      HISTORY_INTERVAL_SEC: "1"
+    volumes:
+      - test-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8090/healthz"]
+      interval: 2s
+      retries: 30
+  link:
+    build:
+      context: .
+      args:
+        DRAWIO_VERSION: v32.7.7
+    image: drawio-collab:test
+    ports:
+      - "8092:8092"
+    environment:
+      PORT: "8092"
+      COLLAB_TEST_HOOKS: "1"
+      ACCESS_MODE: link
+      ROOM_SECRET: test-secret
+    volumes:
+      - test-data-link:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8092/healthz"]
+      interval: 2s
+      retries: 30
+volumes:
+  test-data:
+  test-data-link:

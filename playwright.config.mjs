@@ -18,10 +18,20 @@ export default defineConfig({
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
-  webServer: {
+  // E2E_EXTERNAL=1: test servers that are already running (e.g. the Docker
+  // containers of docker-compose.test.yml) instead of starting them here
+  webServer: process.env.E2E_EXTERNAL === '1' ? undefined : [{
     command: 'node server/server.mjs',
     url: `http://localhost:${PORT}/healthz`,
     reuseExistingServer: false,
-    env: { PORT: String(PORT), COLLAB_TEST_HOOKS: '1', DATA_DIR: 'test-data', MAX_CLIENTS_PER_ROOM: '20' },
-  },
+    env: { PORT: String(PORT), COLLAB_TEST_HOOKS: '1', DATA_DIR: 'test-data', MAX_CLIENTS_PER_ROOM: '20',
+      HISTORY_INTERVAL_SEC: '1' },
+  }, {
+    // second server with capability links (ACCESS_MODE=link), see 10-access
+    command: 'node server/server.mjs',
+    url: `http://localhost:${PORT + 2}/healthz`,
+    reuseExistingServer: false,
+    env: { PORT: String(PORT + 2), COLLAB_TEST_HOOKS: '1', DATA_DIR: 'test-data-link',
+      ACCESS_MODE: 'link', ROOM_SECRET: 'test-secret' },
+  }],
 });

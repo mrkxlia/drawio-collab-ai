@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { Room } from './rooms.mjs';
 import { createStorage, assertRoomId } from './storage.mjs';
+import { OpLog, History } from './persist.mjs';
+import { createAccess } from './access.mjs';
 import { validateMessage, RateLimiter } from './validate.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -27,7 +29,7 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => 
 const CSP_IMG_EXTRA = process.env.CSP_IMG_SRC || '';
 
 // Wire protocol of collab-client.js <-> this server. Bump on incompatible changes.
-export const COLLAB_PROTOCOL = 2;
+export const COLLAB_PROTOCOL = 3;
 // Version of the draw.io build being served. Clients running another build
 // (e.g. a tab opened before an upgrade) are refused: patch semantics change
 // between draw.io releases and mixed clients can corrupt the shared state
@@ -41,13 +43,17 @@ const DRAWIO_VERSION = (() => {
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const storage = createStorage(process.env, DATA_DIR);
+const oplog = new OpLog(DATA_DIR);
+const history = new History(DATA_DIR);
+const access = await createAccess(process.env, DATA_DIR);
 const rooms = new Map();
 let refuseUntil = 0; // test hook: simulate an outage
+let denyUntil = 0;   // test hook: simulate an expired login session
 
 function getRoom(id) {
   let r = rooms.get(id);
   if (!r) {
-    r = new Room(id, storage, log);
+    r = new Room(id, { storage, oplog, history, access, log });
     rooms.set(id, r);
   }
   return r;
@@ -84,6 +90,7 @@ async function albIdentity(req) {
 }
 
 async function identify(req, url) {
+  if (Date.now() < denyUntil) return null;
   if (TRUST_ALB) {
     return await albIdentity(req).catch(() => null); // null = reject
   }
@@ -192,6 +199,14 @@ const OVERRIDES = {
 };
 
 const server = http.createServer(async (req, res) => {
+  try { await route(req, res); } catch (e) {
+    log('request failed', req.url, e.message);
+    if (!res.headersSent) res.writeHead(500);
+    res.end();
+  }
+});
+
+async function route(req, res) {
   const url = new URL(req.url, 'http://x');
   let p;
   try { p = decodeURIComponent(url.pathname); } catch { res.writeHead(400); return res.end(); }
@@ -201,11 +216,7 @@ const server = http.createServer(async (req, res) => {
   if (p === '/') return sendFile(req, res, path.join(PUBLIC_DIR, 'index.html'));
   if (/^\/r\/[A-Za-z0-9_-]{1,64}$/.test(p)) return sendFile(req, res, path.join(PUBLIC_DIR, 'room.html'));
   if (p === '/healthz') { res.writeHead(200); return res.end('ok'); }
-  if (p === '/api/me') {
-    const id = await identify(req, url);
-    res.writeHead(id ? 200 : 401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    return res.end(JSON.stringify(id ? { name: id.name } : {}));
-  }
+  if (p.startsWith('/api/')) return api(req, res, p, url);
   if (p.startsWith('/collab/')) {
     const f = safeJoin(PUBLIC_DIR, p.slice('/collab/'.length));
     return sendFile(req, res, f || '');
@@ -216,7 +227,55 @@ const server = http.createServer(async (req, res) => {
     return sendFile(req, res, f || '');
   }
   res.writeHead(404); res.end('not found');
-});
+}
+
+// ---------- HTTP API ----------
+function json(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff' });
+  res.end(JSON.stringify(body));
+}
+
+// Same-origin check for requests that change something (CSRF): browsers send
+// Origin on POST; a missing or foreign Origin is refused.
+const sameOrigin = req => originAllowed(req);
+
+async function api(req, res, p, url) {
+  const id = await identify(req, url);
+  if (p === '/api/me') return id ? json(res, 200, { name: id.name }) : json(res, 401, {});
+  if (!id) return json(res, 401, { error: 'unauthorized' });
+  if (p === '/api/config') return json(res, 200, { access: access.mode });
+
+  // POST /api/rooms -> a new room with a random name and its links
+  if (p === '/api/rooms' && req.method === 'POST') {
+    if (!sameOrigin(req)) return json(res, 403, { error: 'forbidden' });
+    const room = crypto.randomBytes(9).toString('base64url');
+    return json(res, 200, { room, links: access.links(room, 'edit') });
+  }
+
+  // /api/rooms/<room>/access -> the role of this link and the links it may share
+  const ma = /^\/api\/rooms\/([A-Za-z0-9_-]{1,64})\/access$/.exec(p);
+  if (ma) {
+    const role = access.role(ma[1], url.searchParams);
+    if (!role) return json(res, 403, { error: 'forbidden', access: access.mode });
+    return json(res, 200, { role, access: access.mode, links: access.links(ma[1], role) });
+  }
+
+  // /api/rooms/<room>/history[/<version>]  (any member of the room)
+  const m = /^\/api\/rooms\/([A-Za-z0-9_-]{1,64})\/history(?:\/([A-Za-z0-9_-]{1,200}))?$/.exec(p);
+  if (m && req.method === 'GET') {
+    const role = access.role(m[1], url.searchParams);
+    if (!role) return json(res, 403, { error: 'forbidden' });
+    if (!m[2]) return json(res, 200, { versions: await history.list(m[1]) });
+    const xml = await history.get(m[1], m[2]);
+    if (xml == null) return json(res, 404, { error: 'not found' });
+    res.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': `attachment; filename="${m[1]}-${m[2].split('-')[0]}.drawio"` });
+    return res.end(xml);
+  }
+  json(res, 404, { error: 'not found' });
+}
 
 // ---------- WebSocket ----------
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MSG });
@@ -237,10 +296,13 @@ server.on('upgrade', async (req, socket, head) => {
   try { roomId = assertRoomId(url.searchParams.get('room') || ''); } catch { return reject(socket, 400, 'Bad Request'); }
   const id = await identify(req, url);
   if (!id) return reject(socket, 401, 'Unauthorized');
-  wss.handleUpgrade(req, socket, head, ws => onConnection(ws, roomId, id, url));
+  // ACCESS_MODE=link: the key in the URL decides the role (edit / view).
+  const role = access.role(roomId, url.searchParams);
+  if (!role) return reject(socket, 403, 'Forbidden');
+  wss.handleUpgrade(req, socket, head, ws => onConnection(ws, roomId, id, url, role));
 });
 
-async function onConnection(ws, roomId, id, url) {
+async function onConnection(ws, roomId, id, url, role) {
   // A tab still running another draw.io build or client protocol must reload.
   const dv = url.searchParams.get('dv');
   const pv = Number(url.searchParams.get('pv'));
@@ -264,9 +326,9 @@ async function onConnection(ws, roomId, id, url) {
   }
   const sid = crypto.randomUUID().slice(0, 8);
   const since = url.searchParams.has('since') ? Number(url.searchParams.get('since')) : null;
-  // view=1: read-only connection (the server ignores its edits). With real
-  // authentication, the role should come from the room's access list instead.
-  const viewer = url.searchParams.get('view') === '1';
+  // Read-only connection: the server ignores its edits. With ACCESS_MODE=link
+  // the role comes from the key, otherwise from "view=1" (not enforced then).
+  const viewer = role === 'view';
   room.join(sid, ws, id.name, since, viewer);
   log('join', roomId, sid, id.name, 'clients=' + room.clients.size);
 
@@ -295,6 +357,9 @@ async function onConnection(ws, roomId, id, url) {
       case 'sel':
         room.relay(sid, { t: 'sel', page: msg.page, ids: msg.ids });
         break;
+      case 'view':
+        room.relay(sid, { t: 'view', page: msg.page, x: msg.x, y: msg.y, w: msg.w, h: msg.h });
+        break;
     }
   };
   early.splice(0).forEach(handle);
@@ -302,9 +367,12 @@ async function onConnection(ws, roomId, id, url) {
     room.leave(sid);
     log('leave', roomId, sid, 'clients=' + room.clients.size);
     if (room.clients.size === 0) {
-      room.flush();
+      room.flush({ final: true });
       // keep the room (and its op tail) for a while for reconnects
-      setTimeout(() => { if (room.clients.size === 0) rooms.delete(roomId); }, 10 * 60 * 1000).unref();
+      // (only this Room object: after a reset the map may hold a newer one)
+      setTimeout(() => {
+        if (rooms.get(roomId) === room && room.clients.size === 0) rooms.delete(roomId);
+      }, 10 * 60 * 1000).unref();
     }
   });
 }
@@ -331,6 +399,17 @@ function testHook(p, url, res) {
     return res.end(JSON.stringify(room ? { seq: room.seq, snapshotSeq: room.snapshot.seq,
       ops: room.ops.length, clients: room.clients.size, mismatches: room.mismatches || 0,
       invalid: room.invalid || 0, drawio: DRAWIO_VERSION } : { drawio: DRAWIO_VERSION }));
+  } else if (p === '/__test/nosnap') {
+    // ignore snapshot uploads of a room (to test joining before any snapshot)
+    getRoom(url.searchParams.get('room')).noSnapshots = url.searchParams.get('on') !== '0';
+  } else if (p === '/__test/deny') {
+    // authentication fails for ms (an expired login session)
+    denyUntil = Date.now() + Number(url.searchParams.get('ms') || 0);
+  } else if (p === '/__test/kill') {
+    // crash: drop all rooms without saving (the op log is kept)
+    for (const r of rooms.values()) { r.dead = true; clearTimeout(r.saveTimer); r.saveTimer = null;
+      for (const c of r.clients.values()) c.ws.terminate(); r.clients.clear(); }
+    rooms.clear();
   } else if (p === '/__test/flush') {
     return Promise.all([...rooms.values()].map(r => r.flush())).then(() => { res.writeHead(200); res.end('ok'); });
   } else if (p === '/__test/reset') {
@@ -343,7 +422,7 @@ function testHook(p, url, res) {
 
 async function shutdown() {
   log('shutting down');
-  await Promise.all([...rooms.values()].map(r => r.flush()));
+  await Promise.all([...rooms.values()].map(r => r.flush({ final: true })));
   process.exit(0);
 }
 process.on('SIGINT', shutdown);

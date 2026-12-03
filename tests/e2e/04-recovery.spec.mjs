@@ -19,6 +19,8 @@ test('a user joining right after edits, before any snapshot exists, gets them', 
   // regression: ops after the snapshot were lost for a joiner whose blank page
   // had another id (patched pages kept stale XML)
   const room = uniqueRoom('early');
+  // no snapshot is taken in this room, so B must get the edits as ops
+  await testHook(request, `/__test/nosnap?room=${room}`);
   const A = await openUser(browser, room, 'alice');
   for (let i = 0; i < 3; i++) await insertVertex(A, 'early' + i, i * 130, 60);
   const doc = await expectConverged([A]);

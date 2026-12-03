@@ -11,7 +11,12 @@
  * included once acknowledged) and shows confirmed + its own pending ops.
  * Every client applies the same ops to the same state in the same order, so
  * the documents are identical as soon as nobody has pending ops. Concurrent
- * edits of the same attribute: the op sequenced last wins.
+ * edits of the same attribute: the op sequenced last wins, except styles,
+ * which are merged key by key (see mergeStyle).
+ *
+ * The document = the pages + the synced attributes of the file node (file
+ * variables "vars" and "pageGroups"), which draw.io keeps outside the pages
+ * and sends as EditorUi.DIFF_FILE ("f") in its own realtime.
  */
 (function () {
   'use strict';
@@ -19,8 +24,9 @@
 
   var ROOM = urlParams.room;
   var NAME = urlParams.name || 'guest';
+  var KEY = urlParams.k || '';
   var api = window.__collab = { state: 'loading', peers: [], seq: 0, pending: 0, cursors: {},
-    viewOnly: urlParams.view === '1' };
+    viewOnly: urlParams.view === '1', following: null, lost: [] };
 
   (function waitForDraw() {
     if (window.Draw && typeof window.Draw.loadPlugin === 'function') {
@@ -36,6 +42,50 @@
     else setTimeout(function () { waitForFile(ui); }, 50);
   }
 
+  // File node attributes that belong to the document (DrawioFile keeps the
+  // same list plus "vars", see DrawioFile.syncedFileAttributes).
+  var FILE_ATTRS = ['vars', 'pageGroups'];
+
+  // ---------- style merge ----------
+  // Styles are "key=value;" lists (plus bare names like "text" or a style
+  // class). draw.io sends the whole string, so two people changing different
+  // keys of the same shape at the same time would lose one change. Each op
+  // carries the style it started from (sb); when it is applied to a state
+  // whose style has changed since, only the keys this op changed are applied.
+  function parseStyle(s) {
+    var out = [];
+    String(s || '').split(';').forEach(function (tok) {
+      if (!tok) return;
+      var i = tok.indexOf('=');
+      out.push(i < 0 ? [tok, null] : [tok.slice(0, i), tok.slice(i + 1)]);
+    });
+    return out;
+  }
+  function styleMap(list) {
+    var m = Object.create(null);
+    list.forEach(function (e) { m[e[0]] = e[1]; });
+    return m;
+  }
+  function mergeStyle(base, mine, current) {
+    if (current === base || current === mine) return mine;
+    if (mine === base) return current;
+    var b = styleMap(parseStyle(base)), m = parseStyle(mine), mm = styleMap(m);
+    var out = parseStyle(current);
+    var idx = Object.create(null);
+    out.forEach(function (e, i) { idx[e[0]] = i; });
+    m.forEach(function (e) {
+      if (!(e[0] in b) || b[e[0]] !== e[1]) {
+        if (e[0] in idx) out[idx[e[0]]] = [e[0], e[1]];
+        else { idx[e[0]] = out.length; out.push([e[0], e[1]]); }
+      }
+    });
+    var removed = Object.create(null);
+    for (var k in b) if (!(k in mm)) removed[k] = true;
+    out = out.filter(function (e) { return !removed[e[0]]; });
+    if (!out.length) return null;
+    return out.map(function (e) { return e[1] === null ? e[0] : e[0] + '=' + e[1]; }).join(';') + ';';
+  }
+
   function start(ui, file) {
     var graph = ui.editor.graph;
     var model = graph.model;
@@ -44,14 +94,17 @@
     var ready = false;        // initial state received
     var applying = false;     // suppress local change detection
     var shadow = null;        // pages as last synced
-    var pending = [];         // own ops not yet acknowledged {id, diff}
+    var shadowAttrs = null;   // file attributes as last synced
+    var pending = [];         // own ops not yet acknowledged {id, diff, sb}
     var lastSeq = 0;          // last server seq reflected in local state
     var opCounter = 0, acksSinceSnapshot = 0;
     var flushTimer = null, snapTimer = null;
 
     var forceFull = false;    // next connect asks for the full state
     var outdated = false;     // server runs another draw.io build: reload needed
-    var PROTOCOL = 2;         // must match COLLAB_PROTOCOL in server.mjs
+    var idle = false;         // disconnected because nobody used this tab
+    var failures = 0;         // connection attempts that failed in a row
+    var PROTOCOL = 3;         // must match COLLAB_PROTOCOL in server.mjs
     var checkTimer = null;
 
     api.ui = ui;
@@ -60,13 +113,26 @@
     // arrived, otherwise edits made while loading would be overwritten.
     graph.setEnabled(false);
 
-    function emit() {
+    function emit(extra) {
       api.pending = pending.length;
       api.seq = lastSeq;
+      var msg = { collab: 'status', state: api.state, peers: api.peers, seq: lastSeq,
+        pending: pending.length, sid: mySid, following: api.following, role: api.role,
+        links: api.links };
+      for (var k in extra) msg[k] = extra[k];
+      post(msg);
+    }
+
+    function post(msg) {
       try {
-        window.parent.postMessage(JSON.stringify({ collab: 'status', state: api.state,
-          peers: api.peers, seq: lastSeq, pending: pending.length }), location.origin);
+        window.parent.postMessage(JSON.stringify(msg), location.origin);
       } catch (e) { /* ignore */ }
+    }
+
+    function notify(kind, text, extra) {
+      var msg = { collab: 'notice', kind: kind, text: text };
+      for (var k in extra) msg[k] = extra[k];
+      post(msg);
     }
 
     function send(msg) {
@@ -75,9 +141,35 @@
 
     function clonePages() { return ui.clonePages(ui.pages); }
 
-    // Canonical form of a page list: ids, parents, values, styles, geometry,
-    // terminals and child order of every cell on every page.
-    function canonicalOf(pages) {
+    // ---------- file attributes ----------
+    function readAttrs(node) {
+      var out = {};
+      FILE_ATTRS.forEach(function (a) {
+        out[a] = node && node.nodeName == 'mxfile' ? node.getAttribute(a) : null;
+      });
+      return out;
+    }
+    function attrsOfXml(xml) {
+      try { return readAttrs(mxUtils.parseXml(xml).documentElement); } catch (e) { return readAttrs(null); }
+    }
+    function diffAttrs(a, b) {
+      var out = null;
+      FILE_ATTRS.forEach(function (k) {
+        if ((a[k] || null) !== (b[k] || null)) { out = out || {}; out[k] = b[k] || null; }
+      });
+      return out;
+    }
+    function patchAttrs(attrs, f) {
+      var out = {};
+      FILE_ATTRS.forEach(function (k) {
+        out[k] = f && f[k] !== undefined ? f[k] : attrs[k];
+      });
+      return out;
+    }
+
+    // Canonical form of a document: file attributes plus ids, parents,
+    // values, styles, geometry, terminals and child order of every cell.
+    function canonicalOf(pages, attrs) {
       var out = [];
       pages.forEach(function (p) {
         ui.updatePageRoot(p);
@@ -92,7 +184,9 @@
         })(p.root);
         out.push({ id: p.getId(), name: p.getName(), cells: cells });
       });
-      return JSON.stringify(out);
+      var a = {};
+      FILE_ATTRS.forEach(function (k) { a[k] = attrs[k] || null; });
+      return JSON.stringify({ attrs: a, pages: out });
     }
 
     // 53-bit string hash (cyrb53). No WebCrypto, so it also works over http.
@@ -116,7 +210,7 @@
       clearTimeout(checkTimer);
       checkTimer = setTimeout(function () {
         if (!ready || !confirmed) return;
-        send({ t: 'check', seq: lastSeq, h: hash(canonicalOf(confirmed)) });
+        send({ t: 'check', seq: lastSeq, h: hash(canonicalOf(confirmed, confirmedAttrs)) });
       }, 1000);
     }
 
@@ -135,23 +229,88 @@
     // confirmed is identical everywhere. What the user sees is
     // confirmed + own pending ops; once pending is empty, all views match.
     var confirmed = null;
+    var confirmedAttrs = readAttrs(null);
 
-    function applyToPages(pages, diff) {
+    // id -> cell maps of pages, built lazily per call
+    function cellIndex(pages) {
+      var byPage = Object.create(null);
+      return function (pageId, cellId) {
+        var m = byPage[pageId];
+        if (!m) {
+          m = byPage[pageId] = Object.create(null);
+          for (var i = 0; i < pages.length; i++) {
+            if (pages[i] && pages[i].getId() == pageId) {
+              ui.updatePageRoot(pages[i]);
+              (function walk(c) {
+                if (c.id != null) m[c.id] = c;
+                for (var j = 0; j < (c.children ? c.children.length : 0); j++) walk(c.children[j]);
+              })(pages[i].root);
+              break;
+            }
+          }
+        }
+        return m[cellId];
+      };
+    }
+
+    // Applies an op to a page list and returns the new list.
+    function applyToPages(pages, op) {
+      var diff = JSON.parse(JSON.stringify(op.diff));
+      delete diff[EditorUi.DIFF_FILE];
+      if (op.sb && diff[EditorUi.DIFF_UPDATE]) {
+        var find = cellIndex(pages);
+        for (var pid in op.sb) {
+          var pu = diff[EditorUi.DIFF_UPDATE][pid];
+          var cu = pu && pu.cells && pu.cells[EditorUi.DIFF_UPDATE];
+          if (!cu) continue;
+          for (var cid in op.sb[pid]) {
+            if (!cu[cid] || !('style' in cu[cid])) continue;
+            var cell = find(pid, cid);
+            if (!cell) continue;
+            var cur = cell.style == null ? null : cell.style;
+            var base = op.sb[pid][cid];
+            if (typeof base !== 'string' && base !== null) continue;
+            cu[cid].style = mergeStyle(base, cu[cid].style, cur);
+          }
+        }
+      }
       // markPages=true: flags patched pages so their cached XML is re-encoded
       // from the patched cells (otherwise a page inserted into the editor
       // later would carry its stale, pre-patch XML)
-      return ui.patchPages(pages, JSON.parse(JSON.stringify(diff)), true);
+      return ui.patchPages(pages, diff, true);
+    }
+
+    function applyOp(op) {
+      confirmed = applyToPages(confirmed, op);
+      confirmedAttrs = patchAttrs(confirmedAttrs, op.diff[EditorUi.DIFF_FILE]);
+    }
+
+    // The document the user should see: confirmed + own pending ops.
+    function localState() {
+      var pages = ui.clonePages(confirmed);
+      var attrs = confirmedAttrs;
+      pending.forEach(function (p) {
+        pages = applyToPages(pages, p);
+        attrs = patchAttrs(attrs, p.diff[EditorUi.DIFF_FILE]);
+      });
+      return { pages: pages, attrs: attrs };
     }
 
     // Makes the editor show confirmed + pending.
     function render() {
-      var local = ui.clonePages(confirmed);
-      pending.forEach(function (p) { local = applyToPages(local, p.diff); });
-      var diff = ui.diffPages(ui.pages, local);
+      var local = localState();
+      var diff = ui.diffPages(ui.pages, local.pages);
+      var f = diffAttrs(readAttrs(ui.fileNode), local.attrs);
+      if (f) diff[EditorUi.DIFF_FILE] = f;
       if (!mxUtils.isEmptyObject(diff)) {
         applying = true;
         try {
+          // also applies the file attributes (patchFileNode)
           file.patch([diff], null, false);
+          if (f) {
+            if (typeof ui.updateFileVars === 'function') ui.updateFileVars();
+            graph.refresh();
+          }
         } finally {
           applying = false;
         }
@@ -161,7 +320,8 @@
       // change of this client and must reach the others, otherwise the
       // shared state never contains it. So the shadow is the patched state,
       // not a copy of the editor.
-      shadow = local;
+      shadow = local.pages;
+      shadowAttrs = local.attrs;
       repairEdges(diff);
       if (ready) scheduleReactiveFlush();
     }
@@ -182,7 +342,8 @@
     }
 
     function scheduleReactiveFlush() {
-      if (!mxUtils.isEmptyObject(ui.diffPages(shadow, ui.pages))) {
+      if (!mxUtils.isEmptyObject(ui.diffPages(shadow, ui.pages)) ||
+          diffAttrs(shadowAttrs, readAttrs(ui.fileNode))) {
         api.reactive = (api.reactive || 0) + 1;
         if (!flushTimer) flushTimer = setTimeout(flushLocal, 30);
       }
@@ -200,20 +361,70 @@
         console.warn('collab: page root out of sync, change not sent');
       }
       var diff = ui.diffPages(shadow, ui.pages);
+      var attrs = readAttrs(ui.fileNode);
+      var f = diffAttrs(shadowAttrs, attrs);
+      if (f) diff[EditorUi.DIFF_FILE] = f;
       if (mxUtils.isEmptyObject(diff)) return;
-      shadow = clonePages();
       var op = { id: clientId + ':' + (++opCounter), diff: JSON.parse(JSON.stringify(diff)) };
+      // base styles for the style merge
+      var sb = null, find = cellIndex(shadow);
+      var upd = diff[EditorUi.DIFF_UPDATE] || {};
+      for (var pid in upd) {
+        var cu = upd[pid].cells && upd[pid].cells[EditorUi.DIFF_UPDATE];
+        for (var cid in cu || {}) {
+          if (!('style' in cu[cid])) continue;
+          var before = find(pid, cid);
+          if (!before) continue;
+          sb = sb || {};
+          sb[pid] = sb[pid] || {};
+          sb[pid][cid] = before.style == null ? null : before.style;
+        }
+      }
+      if (sb) op.sb = sb;
+      shadow = clonePages();
+      shadowAttrs = attrs;
       pending.push(op);
-      send({ t: 'op', id: op.id, diff: op.diff });
+      sendOp(op);
       emit();
     }
 
-    model.addListener(mxEvent.CHANGE, function () {
+    function sendOp(op) {
+      var m = { t: 'op', id: op.id, diff: op.diff };
+      if (op.sb) m.sb = op.sb;
+      send(m);
+    }
+
+    function scheduleFlush() {
       if (applying || !ready) return;
       if (!flushTimer) flushTimer = setTimeout(flushLocal, 30);
-    });
+    }
+    model.addListener(mxEvent.CHANGE, scheduleFlush);
+    // File variables and page groups change the file node, not the model.
+    var fileChanged = file.fileChanged;
+    file.fileChanged = function () {
+      var r = fileChanged.apply(this, arguments);
+      scheduleFlush();
+      return r;
+    };
 
     // ---------- snapshots ----------
+    // XML of the confirmed state, with the confirmed file attributes (the
+    // editor's file node may carry pending changes).
+    function confirmedXml() {
+      var node = ui.fileNode;
+      var saved = readAttrs(node);
+      try {
+        FILE_ATTRS.forEach(function (k) {
+          if (confirmedAttrs[k] != null) node.setAttribute(k, confirmedAttrs[k]); else node.removeAttribute(k);
+        });
+        return ui.getXmlForPages(confirmed);
+      } finally {
+        FILE_ATTRS.forEach(function (k) {
+          if (saved[k] != null) node.setAttribute(k, saved[k]); else node.removeAttribute(k);
+        });
+      }
+    }
+
     function scheduleSnapshot() {
       clearTimeout(snapTimer);
       var delay = acksSinceSnapshot >= 30 ? 0 : 1500;
@@ -221,15 +432,127 @@
         if (!ready || !confirmed || !ws || ws.readyState !== 1) return;
         acksSinceSnapshot = 0;
         // the confirmed state is exactly the server state at lastSeq
-        send({ t: 'snapshot', seq: lastSeq, xml: ui.getXmlForPages(confirmed) });
+        send({ t: 'snapshot', seq: lastSeq, xml: confirmedXml() });
       }, delay);
     }
+
+    // ---------- changes lost to a concurrent delete ----------
+    // Deletes win: when someone removes a shape (or its container) while you
+    // are still changing it, your change disappears. draw.io's own realtime
+    // resurrects such cells instead; here the user is told and can restore.
+    // Snapshot of the cells the pending ops touch, taken before remote ops.
+    function touchedBefore() {
+      if (!pending.length) return null;
+      var touched = [];
+      pending.forEach(function (p) {
+        var upd = p.diff[EditorUi.DIFF_UPDATE] || {};
+        for (var pid in upd) {
+          var cells = upd[pid].cells || {};
+          (cells[EditorUi.DIFF_INSERT] || []).forEach(function (c) { touched.push([pid, c.id]); });
+          for (var cid in cells[EditorUi.DIFF_UPDATE] || {}) touched.push([pid, cid]);
+        }
+        (p.diff[EditorUi.DIFF_INSERT] || []).forEach(function (pg) {
+          if (pg && pg.id) touched.push([pg.id, null]);
+        });
+      });
+      if (!touched.length) return null;
+      var curId = currentPageId();
+      var before = [];
+      var find = cellIndex(ui.pages);
+      touched.forEach(function (t) {
+        if (t[1] == null) return;
+        var cell = find(t[0], t[1]);
+        if (!cell || before.some(function (b) { return b.page === t[0] && b.id === t[1]; })) return;
+        var entry = { page: t[0], id: t[1], label: cell.value != null ? graph.convertValueToString(cell) : '' };
+        if (t[0] === curId && model.getCell(t[1]) === cell) {
+          // deep copy for restoring, with absolute geometry and the drawn ends of edges
+          entry.parentId = cell.parent ? cell.parent.id : null;
+          entry.origin = ui.getAbsoluteOrigin(cell.parent);
+          entry.clone = model.cloneCell(cell, true);
+          // clones get no id (mxCell.mxTransient): keep the original ids so
+          // that the restored cells are the same cells for everyone
+          (function copyIds(orig, copy) {
+            copy.id = orig.id;
+            for (var i = 0; i < (orig.children ? orig.children.length : 0); i++) copyIds(orig.children[i], copy.children[i]);
+          })(cell, entry.clone);
+          var st = graph.view.getState(cell);
+          if (cell.edge && st && st.absolutePoints && st.absolutePoints.length > 1) {
+            var s = graph.view.scale, tr = graph.view.translate;
+            var toModel = function (pt) { return pt ? new mxPoint(pt.x / s - tr.x, pt.y / s - tr.y) : null; };
+            entry.ends = [toModel(st.absolutePoints[0]), toModel(st.absolutePoints[st.absolutePoints.length - 1])];
+            entry.terminals = [cell.source ? cell.source.id : null, cell.target ? cell.target.id : null];
+          }
+        }
+        before.push(entry);
+      });
+      return before;
+    }
+
+    function reportLost(before) {
+      if (!before || !before.length) return;
+      var find = cellIndex(ui.pages);
+      var lost = before.filter(function (b) { return !find(b.page, b.id); });
+      // only the outermost lost cells (their copies contain the children)
+      var ids = Object.create(null);
+      lost.forEach(function (b) { ids[b.page + '/' + b.id] = true; });
+      lost = lost.filter(function (b) {
+        if (!b.clone) return true;
+        for (var c = b.clone.parent; c; c = c.parent) if (ids[b.page + '/' + c.id]) return false;
+        return true;
+      });
+      if (!lost.length) return;
+      api.lost = api.lost.concat(lost);
+      api.lostCount = (api.lostCount || 0) + lost.length;
+      var names = lost.map(function (b) { return b.label; }).filter(Boolean).slice(0, 3).join('、');
+      notify('lost', lost.length + ' 個の図形への変更が、他の人の削除によって失われました' +
+        (names ? '（' + names + '）' : ''), { restorable: lost.some(function (b) { return b.clone; }) });
+    }
+
+    // Puts lost cells back (on the current page) as a normal, undoable edit.
+    api.restoreLost = function () {
+      var items = api.lost.filter(function (b) { return b.clone && b.page === currentPageId(); });
+      api.lost = [];
+      if (!items.length || !graph.isEnabled()) return 0;
+      var layer = graph.getDefaultParent();
+      var restored = [];
+      model.beginUpdate();
+      try {
+        items.forEach(function (b) {
+          var cell = b.clone;
+          var parent = b.parentId != null ? model.getCell(b.parentId) : null;
+          if (model.getCell(cell.id)) return; // already back
+          if (!parent) {
+            parent = layer;
+            // keep the absolute position when the container is gone
+            if (cell.geometry && !cell.edge && b.origin) {
+              cell.geometry = cell.geometry.clone();
+              cell.geometry.translate(b.origin.x, b.origin.y);
+            }
+          }
+          var src = null, trg = null;
+          if (cell.edge) {
+            src = b.terminals && b.terminals[0] ? model.getCell(b.terminals[0]) : null;
+            trg = b.terminals && b.terminals[1] ? model.getCell(b.terminals[1]) : null;
+            cell.geometry = cell.geometry ? cell.geometry.clone() : new mxGeometry();
+            cell.geometry.relative = true;
+            if (!src && b.ends) cell.geometry.setTerminalPoint(b.ends[0], true);
+            if (!trg && b.ends) cell.geometry.setTerminalPoint(b.ends[1], false);
+          }
+          graph.addCell(cell, parent, null, src, trg);
+          restored.push(cell);
+        });
+      } finally {
+        model.endUpdate();
+      }
+      if (restored.length) graph.setSelectionCells(restored);
+      return restored.length;
+    };
 
     // ---------- remote messages ----------
     // Applies sequenced ops to confirmed; own ops among them are done.
     function applySequenced(ops) {
       ops.forEach(function (o) {
-        confirmed = applyToPages(confirmed, o.diff);
+        applyOp(o);
         pending = pending.filter(function (p) { return p.id !== o.id; });
       });
     }
@@ -237,32 +560,45 @@
     function onWelcome(msg) {
       api.lastWelcome = { mode: msg.mode, seq: msg.seq, ops: msg.ops.length, snapshotSeq: msg.snapshot && msg.snapshot.seq };
       mySid = msg.sid;
+      api.sid = msg.sid;
       api.peers = msg.peers;
       api.color = msg.color;
+      api.role = msg.role;
+      api.links = msg.links;
+      // the server decides the role (ACCESS_MODE=link: from the key)
+      if (msg.role === 'view') api.viewOnly = true;
       flushLocal();
+      var before = touchedBefore();
       if (msg.mode === 'full') {
         confirmed = ui.getPagesForXml(msg.snapshot.xml);
+        confirmedAttrs = attrsOfXml(msg.snapshot.xml);
       }
       applySequenced(msg.ops);
       lastSeq = msg.seq;
       render();
+      reportLost(before);
       ready = true;
       forceFull = false;
       retry = 0;
+      failures = 0;
       api.state = 'online';
-      if (!api.viewOnly) graph.setEnabled(true);
+      graph.setEnabled(!api.viewOnly);
       scheduleReactiveFlush();
       // Ops still pending were never sequenced (or the ack was lost): send
       // them again; the server ignores ids it has already sequenced.
-      pending.forEach(function (p) { send({ t: 'op', id: p.id, diff: p.diff }); });
+      pending.forEach(sendOp);
+      sendView(true);
       emit();
     }
 
     function onOp(msg) {
+      if (msg.seq <= lastSeq) return; // already have it
       flushLocal();
-      confirmed = applyToPages(confirmed, msg.diff);
+      var before = touchedBefore();
+      applyOp(msg);
       lastSeq = msg.seq;
       render();
+      reportLost(before);
       refreshOverlays();
       scheduleCheck();
       emit();
@@ -276,7 +612,7 @@
       });
       if (op && msg.seq > lastSeq) {
         // the server put our op right after everything we have received
-        confirmed = applyToPages(confirmed, op.diff);
+        applyOp(op);
         lastSeq = msg.seq;
       } else if (op) {
         // a resent op the server had already sequenced (its ack was lost):
@@ -291,27 +627,34 @@
 
     // ---------- connection ----------
     function connect() {
+      if (ws || outdated) return;
       api.state = ready ? 'reconnecting' : 'connecting';
+      if (failures >= 2 && api.authExpired) api.state = 'unauthorized';
       emit();
       var url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host +
         '/rt?room=' + encodeURIComponent(ROOM) + '&name=' + encodeURIComponent(NAME) +
-        (api.viewOnly ? '&view=1' : '') +
+        (urlParams.view === '1' ? '&view=1' : '') + (KEY ? '&k=' + encodeURIComponent(KEY) : '') +
         // the server refuses clients running another draw.io build or protocol
         '&dv=' + encodeURIComponent(EditorUi.VERSION) + '&pv=' + PROTOCOL +
         (ready && !forceFull ? '&since=' + lastSeq : '');
-      ws = new WebSocket(url);
-      ws.onmessage = function (e) {
+      var sock = ws = new WebSocket(url);
+      var opened = false;
+      sock.onopen = function () { opened = true; };
+      sock.onmessage = function (e) {
         var msg;
         try { msg = JSON.parse(e.data); } catch (err) { return; }
         try {
           switch (msg.t) {
-            case 'welcome': onWelcome(msg); break;
+            case 'welcome': api.authExpired = false; onWelcome(msg); break;
             case 'op': if (ready) onOp(msg); break;
             case 'ack': onAck(msg); break;
             case 'peers': api.peers = msg.peers; emit(); break;
             case 'leave': removeRemote(msg.sid); break;
             case 'cursor': onCursor(msg); break;
             case 'sel': onSel(msg); break;
+            case 'view': onView(msg); break;
+            case 'history': post({ collab: 'history' }); break;
+            case 'version': post({ collab: 'version', ok: msg.ok, version: msg.version }); break;
             case 'resync': resync('server: state differs from other clients'); break;
             case 'outdated': outdated = true; api.state = 'outdated'; graph.setEnabled(false); emit(); break;
           }
@@ -321,19 +664,64 @@
           if (msg.t === 'op' || msg.t === 'welcome' || msg.t === 'ack') resync('apply failed');
         }
       };
-      ws.onclose = function () {
-        ws = null;
+      sock.onclose = function () {
+        if (ws === sock) ws = null;
         if (outdated) return; // a reload is needed, reconnecting cannot help
-        api.state = 'offline';
         for (var sid in remotes) removeRemote(sid);
+        if (idle) { api.state = 'idle'; emit(); return; }
+        failures = opened ? 0 : failures + 1;
+        api.state = api.authExpired ? 'unauthorized' : 'offline';
         emit();
+        // Several failed attempts: maybe the login session expired (behind
+        // ALB+Cognito the WebSocket is then refused). Ask the server.
+        if (failures >= 2) checkAuth();
         var delay = Math.min(500 * Math.pow(2, retry++), 5000);
         setTimeout(connect, delay);
       };
     }
 
+    function checkAuth() {
+      try {
+        fetch('/api/me', { redirect: 'manual', cache: 'no-store' }).then(function (r) {
+          // 401, or a redirect to the identity provider
+          var expired = r.status === 401 || r.type === 'opaqueredirect';
+          if (expired !== !!api.authExpired) {
+            api.authExpired = expired;
+            if (!ws) { api.state = expired ? 'unauthorized' : 'offline'; emit(); }
+          }
+        }, function () { /* server unreachable: just offline */ });
+      } catch (e) { /* ignore */ }
+    }
+
+    // ---------- idle tabs ----------
+    // Like draw.io (DrawioFileSync.inactivityTimeoutSeconds): a tab nobody
+    // uses for a long time lets go of its connection, and comes back with the
+    // missed changes as soon as it is used again.
+    var IDLE_MS = Number(urlParams.collabIdle || 1800) * 1000;
+    var lastInput = Date.now();
+    function activity() {
+      lastInput = Date.now();
+      if (idle) {
+        idle = false;
+        retry = 0;
+        connect();
+      }
+    }
+    ['mousemove', 'mousedown', 'keydown', 'wheel', 'touchstart', 'focus'].forEach(function (ev) {
+      window.addEventListener(ev, activity, true);
+    });
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) activity(); });
+    setInterval(function () {
+      if (!idle && ready && ws && !pending.length && Date.now() - lastInput > IDLE_MS) {
+        idle = true;
+        api.idles = (api.idles || 0) + 1;
+        ws.close();
+      }
+    }, Math.min(10000, IDLE_MS / 2));
+    api.wake = activity;
+
     // ---------- presence: cursors and selections ----------
-    var remotes = {}; // sid -> { name, color, page, x, y, ids, el, highlights }
+    var remotes = {}; // sid -> { name, color, page, x, y, ids, el, highlights, view }
     var lastCursor = 0, cursorTimer = null;
 
     function currentPageId() { return ui.currentPage ? ui.currentPage.getId() : null; }
@@ -373,11 +761,14 @@
         r.el = document.createElement('div');
         r.el.className = 'collab-cursor';
         r.el.setAttribute('data-name', msg.name);
-        r.el.style.cssText = 'position:absolute;pointer-events:none;z-index:3;transition:left 80ms linear,top 80ms linear;';
+        r.el.style.cssText = 'position:absolute;pointer-events:none;z-index:3;transition:left 80ms linear,top 80ms linear;display:none;';
         r.el.innerHTML = '<svg width="14" height="20" viewBox="0 0 14 20" style="display:block">' +
-          '<path d="M0 0 L0 16 L4 12 L7 19 L10 18 L7 11 L13 11 Z" fill="' + msg.color +
-          '" stroke="white" stroke-width="1"/></svg><span style="display:inline-block;margin:-4px 0 0 10px;padding:1px 6px;border-radius:4px;' +
-          'font:12px sans-serif;color:#fff;white-space:nowrap;background:' + msg.color + '"></span>';
+          '<path d="M0 0 L0 16 L4 12 L7 19 L10 18 L7 11 L13 11 Z" stroke="white" stroke-width="1"/></svg>' +
+          '<span style="display:inline-block;margin:-4px 0 0 10px;padding:1px 6px;border-radius:4px;' +
+          'font:12px sans-serif;color:#fff;white-space:nowrap"></span>';
+        // colors come from the server, but set them as properties, not markup
+        r.el.querySelector('path').setAttribute('fill', msg.color);
+        r.el.querySelector('span').style.background = msg.color;
         r.el.querySelector('span').textContent = msg.name;
         graph.container.appendChild(r.el);
       }
@@ -425,6 +816,7 @@
 
     function removeRemote(sid) {
       var r = remotes[sid];
+      if (sid === api.following) { api.following = null; emit(); }
       if (!r) return;
       r.highlights.forEach(function (h) { h.destroy(); });
       if (r.el.parentNode) r.el.parentNode.removeChild(r.el);
@@ -444,10 +836,110 @@
     ui.editor.addListener('pageSelected', refreshOverlays);
     ui.addListener('pageSelected', refreshOverlays);
 
+    // ---------- follow a user (viewport sharing) ----------
+    // Everyone shares the area they look at (graph coordinates). Following a
+    // user shows the same area, also across pages, until you scroll or zoom.
+    var viewTimer = null, lastViewSent = '', moving = false;
+    function visibleArea() {
+      var s = graph.view.scale, t = graph.view.translate, c = graph.container;
+      return { page: currentPageId(), x: Math.round(c.scrollLeft / s - t.x), y: Math.round(c.scrollTop / s - t.y),
+        w: Math.max(1, Math.round(c.clientWidth / s)), h: Math.max(1, Math.round(c.clientHeight / s)) };
+    }
+    function sendView(force) {
+      clearTimeout(viewTimer);
+      viewTimer = setTimeout(function () {
+        if (!ready) return;
+        var v = visibleArea();
+        var key = JSON.stringify(v);
+        if (!force && key === lastViewSent) return;
+        lastViewSent = key;
+        v.t = 'view';
+        send(v);
+      }, force ? 0 : 150);
+    }
+    graph.container.addEventListener('scroll', function () { sendView(); });
+    graph.view.addListener(mxEvent.SCALE, function () { sendView(); });
+    graph.view.addListener(mxEvent.SCALE_AND_TRANSLATE, function () { sendView(); });
+    ui.addListener('pageSelected', function () { sendView(); });
+
+    function showArea(v) {
+      moving = true;
+      try {
+        if (v.page !== currentPageId()) {
+          var page = ui.getPageById ? ui.getPageById(v.page) : null;
+          if (!page) for (var i = 0; i < ui.pages.length; i++) if (ui.pages[i].getId() === v.page) page = ui.pages[i];
+          if (page) ui.selectPage(page);
+        }
+        var c = graph.container;
+        var s = Math.max(0.1, Math.min(4, Math.min(c.clientWidth / v.w, c.clientHeight / v.h)));
+        if (Math.abs(s - graph.view.scale) > 0.001) graph.zoomTo(s);
+        var t = graph.view.translate;
+        s = graph.view.scale;
+        c.scrollLeft = Math.round((v.x + t.x) * s - (c.clientWidth - v.w * s) / 2);
+        c.scrollTop = Math.round((v.y + t.y) * s - (c.clientHeight - v.h * s) / 2);
+      } finally {
+        setTimeout(function () { moving = false; }, 50);
+      }
+    }
+
+    function onView(msg) {
+      var r = remote(msg);
+      r.view = { page: msg.page, x: msg.x, y: msg.y, w: msg.w, h: msg.h };
+      if (api.following === msg.sid) showArea(r.view);
+    }
+
+    api.follow = function (sid) {
+      api.following = sid && remotes[sid] ? sid : null;
+      if (api.following && remotes[sid].view) showArea(remotes[sid].view);
+      emit();
+      return api.following;
+    };
+    // Scrolling or zooming yourself stops following.
+    function stopFollowing() {
+      if (api.following && !moving) { api.following = null; emit(); }
+    }
+    graph.container.addEventListener('wheel', stopFollowing, { passive: true });
+    graph.container.addEventListener('mousedown', stopFollowing);
+    graph.container.addEventListener('touchstart', stopFollowing, { passive: true });
+    window.addEventListener('keydown', stopFollowing, true);
+
+    // ---------- versions ----------
+    // Saves the current confirmed state as a named version (kept for good).
+    api.saveVersion = function (label) {
+      return new Promise(function (resolve) {
+        flushLocal();
+        var t0 = Date.now();
+        (function wait() {
+          if (pending.length && Date.now() - t0 < 5000) return setTimeout(wait, 100);
+          send({ t: 'snapshot', seq: lastSeq, xml: confirmedXml(), label: String(label || '').slice(0, 60) });
+          resolve(true);
+        })();
+      });
+    };
+
+    // Makes the document look like the given version, as one undoable local
+    // edit that is synced like any other (nobody loses the newer state: it is
+    // still in the history, and Ctrl+Z brings it back).
+    api.restoreVersion = function (xml) {
+      if (!ready || api.viewOnly) return false;
+      var pages = ui.getPagesForXml(xml);
+      if (!pages || !pages.length) return false;
+      flushLocal();
+      var diff = ui.diffPages(ui.pages, pages);
+      var f = diffAttrs(readAttrs(ui.fileNode), attrsOfXml(xml));
+      if (f) diff[EditorUi.DIFF_FILE] = f;
+      if (mxUtils.isEmptyObject(diff)) return true;
+      file.patch([diff], null, true);
+      if (f) { if (typeof ui.updateFileVars === 'function') ui.updateFileVars(); graph.refresh(); }
+      flushLocal();
+      return true;
+    };
+
     // ---------- test / debugging API ----------
     // Canonical form of the whole document for convergence checks.
-    api.canonical = function () { return canonicalOf(ui.pages); };
-    api.confirmedHash = function () { return confirmed ? hash(canonicalOf(confirmed)) : null; };
+    api.canonical = function () { return canonicalOf(ui.pages, readAttrs(ui.fileNode)); };
+    api.confirmedHash = function () { return confirmed ? hash(canonicalOf(confirmed, confirmedAttrs)) : null; };
+    api.mergeStyle = mergeStyle;
     // Test hook: silently corrupt the local copy (confirmed and editor) of the
     // first shape, as a bug would, to check that divergence is detected.
     api.debugCorrupt = function () {

@@ -1,0 +1,75 @@
+:root {
+  --bg: #ffffff; --fg: #1f2328; --muted: #5d6670; --line: #d8dde3; --panel: #f6f8fa;
+  --accent: #2b6cb0; --ok-bg: #d4f5dc; --ok-fg: #11632a; --bad-bg: #fde2e1; --bad-fg: #8a1c14;
+  --warn-bg: #fff4d6; --warn-fg: #6b4e00;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #16191d; --fg: #e6e8eb; --muted: #9aa3ad; --line: #30363d; --panel: #1f2328;
+    --accent: #6ea8fe; --ok-bg: #12391f; --ok-fg: #8fe0a6; --bad-bg: #44191a; --bad-fg: #ffb3ad;
+    --warn-bg: #3d3110; --warn-fg: #f3d27a;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; font: 13px system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+button, input { font: inherit; color: inherit; }
+button { padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); cursor: pointer; }
+button:hover { border-color: var(--accent); }
+input { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.hint { color: var(--muted); font-size: 12px; }
+
+/* ---------- lobby ---------- */
+body.lobby { font-size: 15px; }
+.lobby main { max-width: 480px; margin: 72px auto; padding: 0 16px; }
+.lobby label { display: block; margin: 14px 0 4px; }
+.lobby input { width: 100%; }
+.lobby .actions { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+.lobby button { padding: 8px 16px; }
+.lobby button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+/* ---------- room ---------- */
+body.room { display: flex; flex-direction: column; }
+.room header { display: flex; align-items: center; gap: 10px; padding: 6px 12px; flex-wrap: wrap;
+  border-bottom: 1px solid var(--line); background: var(--panel); }
+.room .home { text-decoration: none; color: var(--accent); font-size: 16px; }
+#room { font-weight: 600; }
+#state { padding: 2px 8px; border-radius: 10px; background: var(--line); }
+#state[data-s="online"] { background: var(--ok-bg); color: var(--ok-fg); }
+#state[data-s="offline"], #state[data-s="reconnecting"], #state[data-s="outdated"],
+#state[data-s="unauthorized"], #state[data-s="forbidden"] { background: var(--bad-bg); color: var(--bad-fg); }
+#state[data-s="idle"] { background: var(--warn-bg); color: var(--warn-fg); }
+#peers { display: flex; gap: 6px; flex: 1; flex-wrap: wrap; }
+.peer { padding: 2px 8px; border-radius: 10px; color: #fff; border: 2px solid transparent; font-size: 12px; }
+button.peer { cursor: pointer; }
+.peer.following { border-color: var(--fg); box-shadow: 0 0 0 2px var(--bg) inset; }
+.room main { flex: 1; display: flex; min-height: 0; }
+iframe { flex: 1; border: 0; width: 100%; min-width: 0; }
+#history { width: 300px; border-left: 1px solid var(--line); background: var(--bg); padding: 10px; overflow: auto; }
+#history .panel-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+#versionForm { display: flex; gap: 6px; }
+#versionForm input { flex: 1; min-width: 0; }
+#versions { list-style: none; padding: 0; margin: 0; }
+#versions li { padding: 8px 0; border-top: 1px solid var(--line); }
+#versions .when { font-weight: 600; }
+#versions .label { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 8px;
+  background: var(--warn-bg); color: var(--warn-fg); }
+#versions .row { display: flex; gap: 6px; margin-top: 4px; }
+#versions .row a { color: var(--accent); }
+dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg);
+  width: min(560px, calc(100vw - 32px)); }
+dialog h2 { margin-top: 0; font-size: 16px; }
+.link-row { margin: 10px 0; }
+.link-row label { display: block; font-weight: 600; margin-bottom: 4px; }
+.link-row div { display: flex; gap: 6px; }
+.link-row input { flex: 1; min-width: 0; }
+#toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px;
+  max-width: min(420px, calc(100vw - 32px)); z-index: 10; }
+.toast { padding: 10px 12px; border-radius: 8px; background: var(--fg); color: var(--bg);
+  box-shadow: 0 4px 16px rgba(0,0,0,.25); display: flex; gap: 10px; align-items: center; }
+.toast.warn { background: var(--warn-bg); color: var(--warn-fg); border: 1px solid var(--warn-fg); }
+.toast button { flex: none; }
+.toast span { flex: 1; }
+@media (max-width: 640px) {
+  #history { position: fixed; inset: 44px 0 0 auto; width: min(320px, 100vw); z-index: 5; }
+  #export { display: none; }
+}

@@ -8,7 +8,8 @@
 //
 // State kept per room:
 //   snapshot  full XML at some seq (uploaded by clients, persisted to storage)
-//   ops       ops after the snapshot (plus a tail kept for reconnect catch-up)
+//   ops       ops after the snapshot (plus a tail kept for reconnect catch-up),
+//             also appended to the op log so that a crash loses nothing
 
 const OP_TAIL = 500;          // ops kept for reconnect catch-up
 const RECENT_IDS = 2000;      // op ids remembered for de-duplication
@@ -20,18 +21,22 @@ export const EMPTY_XML =
   '<mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel></diagram></mxfile>';
 
 export class Room {
-  constructor(id, storage, log = () => {}) {
+  constructor(id, { storage, oplog = null, history = null, access = null, log = () => {} }) {
     this.id = id;
     this.storage = storage;
+    this.oplog = oplog;
+    this.history = history;
+    this.access = access;
     this.log = log;
-    this.clients = new Map();   // sid -> { ws, name, color }
+    this.clients = new Map();   // sid -> { ws, name, color, viewer }
     this.seq = 0;
     this.snapshot = { xml: EMPTY_XML, seq: 0 };
-    this.ops = [];              // { seq, id, diff, from }
+    this.ops = [];              // { seq, id, diff, sb, from }
     this.recentIds = new Map(); // op id -> seq
-    this.checks = new Map();    // seq -> state hash reported first
+    this.checks = new Map();    // seq -> { h, sid } reported first
     this.colorIdx = 0;
     this.saveTimer = null;
+    this.noSnapshots = false;   // test hook
     this.ready = this.load();
   }
 
@@ -41,6 +46,19 @@ export class Room {
       if (xml) this.snapshot = { xml, seq: 0 };
     } catch (e) {
       this.log('load failed', this.id, e.message);
+    }
+    // Ops that were confirmed after the last saved snapshot (crash recovery).
+    try {
+      const saved = this.oplog && await this.oplog.load(this.id);
+      if (saved) {
+        this.snapshot.seq = saved.snapshotSeq;
+        this.ops = saved.ops;
+        this.seq = saved.ops.length ? saved.ops[saved.ops.length - 1].seq : saved.snapshotSeq;
+        for (const o of saved.ops) this.recentIds.set(o.id, o.seq);
+        if (saved.ops.length) this.log('recovered', this.id, saved.ops.length + ' ops after seq ' + saved.snapshotSeq);
+      }
+    } catch (e) {
+      this.log('op log load failed', this.id, e.message);
     }
   }
 
@@ -62,17 +80,18 @@ export class Room {
   join(sid, ws, name, since, viewer = false) {
     const color = COLORS[this.colorIdx++ % COLORS.length];
     this.clients.set(sid, { ws, name, color, viewer });
+    const role = viewer ? 'view' : 'edit';
+    const common = { t: 'welcome', sid, color, seq: this.seq, role,
+      links: this.access ? this.access.links(this.id, role) : null, peers: this.peers() };
 
     // Catch-up path: the client only missed a few ops.
     const first = this.ops.length ? this.ops[0].seq : this.seq + 1;
     let welcome;
     if (Number.isInteger(since) && since >= first - 1 && since <= this.seq) {
-      welcome = { t: 'welcome', mode: 'catchup', sid, color, seq: this.seq,
-        ops: this.ops.filter(o => o.seq > since), peers: this.peers() };
+      welcome = { ...common, mode: 'catchup', ops: this.ops.filter(o => o.seq > since).map(wire) };
     } else {
-      welcome = { t: 'welcome', mode: 'full', sid, color, seq: this.seq,
-        snapshot: this.snapshot,
-        ops: this.ops.filter(o => o.seq > this.snapshot.seq), peers: this.peers() };
+      welcome = { ...common, mode: 'full', snapshot: this.snapshot,
+        ops: this.ops.filter(o => o.seq > this.snapshot.seq).map(wire) };
     }
     this.send(ws, welcome);
     this.broadcast({ t: 'peers', peers: this.peers() }, sid);
@@ -94,38 +113,74 @@ export class Room {
       return;
     }
     const seq = ++this.seq;
-    this.ops.push({ seq, id: msg.id, diff: msg.diff, from: sid });
+    const op = { seq, id: msg.id, diff: msg.diff, from: sid };
+    if (msg.sb) op.sb = msg.sb;
+    this.ops.push(op);
     this.recentIds.set(msg.id, seq);
     if (this.recentIds.size > RECENT_IDS) {
       this.recentIds.delete(this.recentIds.keys().next().value);
     }
+    // Write-behind (appends of a room are serialized): relaying does not wait
+    // for the disk, a crash can only lose the last few milliseconds.
+    if (this.oplog) this.oplog.append(this.id, op).catch(e => this.log('op log append failed', this.id, e.message));
     this.trim();
     this.send(c.ws, { t: 'ack', id: msg.id, seq });
-    this.broadcast({ t: 'op', seq, diff: msg.diff, from: sid }, sid);
+    this.broadcast(wire(op), sid);
   }
 
   snapshotFrom(sid, msg) {
     const c = this.clients.get(sid);
     if (!c || c.viewer || typeof msg.xml !== 'string') return;
-    if (!Number.isInteger(msg.seq) || msg.seq <= this.snapshot.seq || msg.seq > this.seq) return;
+    if (!Number.isInteger(msg.seq) || msg.seq > this.seq || msg.seq < 0) return;
+    if (msg.label != null) return this.saveVersion(c, msg);
+    if (this.noSnapshots || msg.seq <= this.snapshot.seq) return;
     this.snapshot = { xml: msg.xml, seq: msg.seq };
     this.trim();
     this.scheduleSave();
   }
 
+  // Named version ("save version as..."): kept in the history for good.
+  async saveVersion(c, msg) {
+    if (!this.history) return;
+    try {
+      const v = await this.history.save(this.id, msg.seq, msg.xml, msg.label || 'version');
+      this.send(c.ws, { t: 'version', ok: true, version: v });
+      this.broadcast({ t: 'history' });
+    } catch (e) {
+      this.log('version save failed', this.id, e.message);
+      this.send(c.ws, { t: 'version', ok: false });
+    }
+  }
+
   // Every client reports a hash of its confirmed state at some seq. They must
-  // all be equal; a client that differs from the first report is told to resync.
+  // all be equal. The first report is the reference; when a second client
+  // disagrees, a third report decides who is wrong (majority), and a client
+  // that differs from the majority is told to resync.
   check(sid, msg) {
     const c = this.clients.get(sid);
     if (!c || !Number.isInteger(msg.seq) || typeof msg.h !== 'string') return;
-    const known = this.checks.get(msg.seq);
-    if (!known) {
-      this.checks.set(msg.seq, msg.h);
+    let entry = this.checks.get(msg.seq);
+    if (!entry) {
+      entry = { votes: new Map(), sids: new Map() };
+      this.checks.set(msg.seq, entry);
       if (this.checks.size > 200) this.checks.delete(this.checks.keys().next().value);
-    } else if (known !== msg.h) {
-      this.log('state mismatch', this.id, 'seq=' + msg.seq, 'client=' + sid);
-      this.mismatches = (this.mismatches || 0) + 1;
-      this.send(c.ws, { t: 'resync' });
+    }
+    entry.votes.set(msg.h, (entry.votes.get(msg.h) || 0) + 1);
+    entry.sids.set(sid, msg.h);
+    if (entry.votes.size < 2) return;
+    // The hash reported most often wins; ties go to the first one reported.
+    let best = null;
+    for (const [h, n] of entry.votes) if (!best || n > entry.votes.get(best)) best = h;
+    for (const [s, h] of entry.sids) {
+      if (h !== best) {
+        this.log('state mismatch', this.id, 'seq=' + msg.seq, 'client=' + s);
+        this.mismatches = (this.mismatches || 0) + 1;
+        const bad = this.clients.get(s);
+        if (bad) this.send(bad.ws, { t: 'resync' });
+        entry.sids.delete(s);
+        entry.votes.set(h, entry.votes.get(h) - 1);
+        if (!entry.votes.get(h)) entry.votes.delete(h);
+      }
     }
   }
 
@@ -145,17 +200,30 @@ export class Room {
     this.saveTimer = setTimeout(() => this.flush(), this.storage.saveDelayMs ?? 1000);
   }
 
-  async flush() {
+  async flush({ final = false } = {}) {
     clearTimeout(this.saveTimer);
     this.saveTimer = null;
+    if (this.dead) return; // test hook: crashed
     const snap = this.snapshot;
-    if (snap === this.savedSnapshot || snap.seq === 0) return; // nothing new
-    try {
-      await this.storage.save(this.id, snap.xml);
-      this.savedSnapshot = snap;
-    } catch (e) {
-      this.log('save failed', this.id, e.message);
-      this.scheduleSave(); // retry later
+    if (snap !== this.savedSnapshot && snap.seq !== 0) {
+      try {
+        await this.storage.save(this.id, snap.xml);
+        this.savedSnapshot = snap;
+        if (this.oplog) await this.oplog.compact(this.id, snap.seq, this.ops);
+      } catch (e) {
+        this.log('save failed', this.id, e.message);
+        this.scheduleSave(); // retry later
+        return;
+      }
+    }
+    if (this.history && this.savedSnapshot) {
+      try {
+        if (await this.history.maybeAuto(this.id, this.savedSnapshot.seq, this.savedSnapshot.xml, final)) {
+          this.broadcast({ t: 'history' });
+        }
+      } catch (e) {
+        this.log('history save failed', this.id, e.message);
+      }
     }
   }
 
@@ -164,4 +232,11 @@ export class Room {
     if (!c) return;
     this.broadcast({ ...msg, sid, name: c.name, color: c.color }, sid);
   }
+}
+
+// An op as sent to clients.
+function wire(o) {
+  const m = { t: 'op', seq: o.seq, id: o.id, diff: o.diff, from: o.from };
+  if (o.sb) m.sb = o.sb;
+  return m;
 }
