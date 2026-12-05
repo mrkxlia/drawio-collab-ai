@@ -4,6 +4,8 @@
 // win over the proposal's deletes and keep their style keys; everybody sees
 // the shared chat and which shapes a proposal touches.
 import { test, expect } from '@playwright/test';
+import zlib from 'node:zlib';
+import fs from 'node:fs';
 import { uniqueRoom, openUser, openUrl, closeAll, expectConverged, insertVertex, setLabel, getLabel,
   inGraph, cellCount } from './helpers.mjs';
 
@@ -24,6 +26,19 @@ async function ask(u, text) {
 
 // the chat item of the latest run
 const lastRun = u => u.page.locator('#aiLog li.ai-run').last();
+const FIX = new URL('../fixtures/ai/', import.meta.url).pathname;
+// a PNG of random pixels (large and hard to compress)
+function noisePng(w, h) {
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let i = 0; i < raw.length; i++) raw[i] = (i * 2654435761 >>> 13) & 255;
+  for (let y = 0; y < h; y++) raw[y * (w * 3 + 1)] = 0;
+  const crc = b => { let c = ~0; for (const x of b) { c ^= x; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); } return ~c >>> 0; };
+  const chunk = (t, d) => { const l = Buffer.alloc(4); l.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t), d]);
+    const c = Buffer.alloc(4); c.writeUInt32BE(crc(td)); return Buffer.concat([l, td, c]); };
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw, { level: 1 })), chunk('IEND', Buffer.alloc(0))]);
+}
 const outlines = u => u.frame.evaluate(() => window.__collab.ai.outlines());
 const styleOf = (u, id) => inGraph(u, (ui, graph, i) => graph.model.getStyle(graph.model.getCell(i)), id);
 
@@ -270,10 +285,98 @@ test('one run per room, stop, viewers, other origins; the API key never reaches 
     headers: { Origin: BASE } })).status()).toBe(403);
 
   const cfg = await (await request.get(`${BASE}/api/config`)).json();
-  expect(cfg.ai).toEqual({ enabled: true, provider: 'mock', model: 'mock' });
+  expect(cfg.ai).toEqual({ enabled: true, provider: 'mock', model: 'mock',
+    files: { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true } });
   for (const s of seen) expect(s).not.toContain(SECRET);
   expect(seen.length).toBeGreaterThan(5);
   await closeAll([A, V]);
+});
+
+test('attached documents: Office files are read on the server, images are shrunk, bad files are refused', async ({ browser, request }) => {
+  const turns = [
+    { tools: [{ name: 'edit_cells', input: { ops: [{ op: 'add', id: 'n1', shape: 'aws4/application_load_balancer', x: 40, y: 40, label: 'ALB' }] } }] },
+    { text: 'スライドの構成を描きました。' },
+  ];
+  await script(request, 'doc', turns);
+  await script(request, '_default', turns); // for the request without text
+  const room = uniqueRoom('ai-files');
+  const A = await openUser(browser, room, 'alice');
+  const B = await openUser(browser, room, 'bob');
+  await B.page.click('#aiBtn');
+  await A.page.click('#aiBtn');
+  const chips = A.page.locator('#aiFiles li');
+
+  // the file picker (several files), with a large photo that is shrunk before sending
+  const file = (name, mimeType) => ({ name, mimeType, buffer: fs.readFileSync(FIX + name) });
+  await A.page.setInputFiles('#aiFile', [file('arch.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'),
+    file('spec.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'),
+    { name: 'photo.png', mimeType: 'image/png', buffer: noisePng(3000, 1400) }]);
+  await expect(chips).toHaveCount(3);
+  await expect(chips.nth(2)).toContainText('photo.jpg'); // re-encoded
+  // a file can be taken off again
+  await chips.nth(1).locator('button').click();
+  await expect(chips).toHaveCount(2);
+  // old Office formats and unknown files are refused in the browser
+  await A.page.setInputFiles('#aiFile', [{ name: 'old.ppt', mimeType: 'application/vnd.ms-powerpoint', buffer: Buffer.from('x') },
+    { name: 'tool.exe', mimeType: 'application/octet-stream', buffer: Buffer.from('MZ') }]);
+  await expect(A.page.locator('#toasts')).toContainText('古い形式');
+  await expect(A.page.locator('#toasts')).toContainText('この形式の資料は読めません（tool.exe）');
+  await expect(chips).toHaveCount(2);
+
+  // sending without text uses a default request
+  await A.page.fill('#aiInput', '');
+  await A.page.click('#aiSend');
+  await expect(lastRun(A).locator('.ai-actions button', { hasText: '適用する' })).toBeVisible({ timeout: 15_000 });
+  await expect(lastRun(A).locator('.ai-ask .text')).toHaveText('添付した資料をもとに図を作って');
+  await script(request, '_default', []);
+  await expect(chips).toHaveCount(0); // sent files are cleared
+  // everybody sees which files were attached (not their content)
+  await expect(lastRun(B).locator('.ai-ask .ai-files li')).toHaveText(['📎 arch.pptx', '📎 photo.jpg']);
+
+  // what the model got: the slide as text (positions, connectors), the picture
+  // inside the pptx, the photo; then the diagram and the request
+  const last = await (await request.get(`${BASE}/__test/ai-last`)).json();
+  const first = last.messages[0].content;
+  expect(first.map(b => b.type)).toEqual(['text', 'text', 'image', 'text', 'image', 'text']);
+  expect(first[0].text).toMatch(/^<attachment index="1" name="arch.pptx" type="pptx" slide_px="960x540" slides="2">/);
+  expect(first[0].text).toMatch(/\[shape id=\d+ rect x=440 y=150 w=120 h=60\] Web-1 \/ AZ-a/);
+  expect(first[0].text).toMatch(/\[connector id=\d+ line [^\]]*from=\d+ to=\d+ arrow=end\]/);
+  expect(first[1].text).toBe('<attachment_image of="1" part="ppt/media/image1.png"/>');
+  expect(first[3].text).toBe('<attachment index="2" name="photo.jpg" type="image"></attachment>');
+  expect(first[4].source.media_type).toBe('image/jpeg');
+  expect(first[5].text).toContain('<diagram page=');
+  expect(first[5].text).toMatch(/Request from alice:\n添付した資料をもとに図を作って$/);
+
+  // a file the server cannot open is reported with its name
+  await A.page.setInputFiles('#aiFile', [{ name: 'broken.docx', mimeType: 'application/octet-stream',
+    buffer: Buffer.concat([Buffer.from([0x50, 0x4b, 3, 4]), Buffer.alloc(100, 1)]) }]);
+  await expect(chips).toHaveCount(1);
+  await A.page.fill('#aiInput', '[[mock:doc]] 描いて');
+  await A.page.click('#aiSend');
+  await expect(A.page.locator('#toasts')).toContainText('資料を開けませんでした（壊れているか、パスワード付きの可能性があります）（broken.docx）');
+  await expect(chips).toHaveCount(1); // kept, so it can be taken off
+  // pasting an image into the request box attaches it
+  await A.page.locator('#aiInput').focus();
+  await A.page.evaluate(async () => {
+    const c = document.createElement('canvas');
+    c.width = 40; c.height = 30;
+    const blob = await new Promise(r => c.toBlob(r, 'image/png'));
+    const dt = new DataTransfer();
+    dt.items.add(new File([blob], 'image.png', { type: 'image/png' }));
+    document.getElementById('aiInput').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  await expect(chips).toHaveCount(2);
+  await expect(chips.nth(1)).toContainText('image.png');
+
+  // the audit log has the files' names, kinds, sizes and hashes (not their content)
+  const runId = await lastRun(B).getAttribute('data-run');
+  const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const rec = fs.readFileSync(`test-data/audit/ai-${day}.jsonl`, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    .find(r => r.kind === 'run' && r.run === runId);
+  expect(rec.attachments.map(a => [a.name, a.kind])).toEqual([['arch.pptx', 'pptx'], ['photo.jpg', 'image']]);
+  expect(rec.attachments[0].sha256).toMatch(/^[0-9a-f]{64}$/);
+  expect(JSON.stringify(rec)).not.toContain('Web-1');
+  await closeAll([A, B]);
 });
 
 test('link mode: view links read the chat but cannot ask, edit links can', async ({ browser, request }) => {

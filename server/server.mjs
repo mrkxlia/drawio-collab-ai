@@ -280,7 +280,8 @@ async function api(req, res, p, url) {
     if (!sameOrigin(req)) return json(res, 403, { error: 'forbidden' });
     // viewers (view links) cannot use the AI
     if (role !== 'edit' || url.searchParams.get('view') === '1') return json(res, 403, { error: 'read only' });
-    const body = await readJson(req, mai[2] ? 256 * 1024 : 4 * 1024 * 1024);
+    // a request may carry attached files (20 MB, base64) next to the diagram
+    const body = await readJson(req, mai[2] ? 256 * 1024 : 32 * 1024 * 1024);
     if (!body) return json(res, 413, { error: 'body too large or not JSON' });
     if (!mai[2]) return ai.run(req, res, { room: mai[1], user: id, body });
     return ai.report(req, res, { room: mai[1], runId: mai[2], user: id, body });

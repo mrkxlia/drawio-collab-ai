@@ -43,6 +43,7 @@ export async function createClaudeProvider(env, { bedrock = false } = {}) {
   return {
     name: bedrock ? 'bedrock' : 'anthropic',
     model,
+    accepts: { image: true, pdf: true },
     endpoint, // bedrock only: 'mantle' or 'invoke'
     async turn({ system, tools, messages, signal, onText }) {
       const params = {
@@ -53,7 +54,11 @@ export async function createClaudeProvider(env, { bedrock = false } = {}) {
         // tool inputs stream as they are generated; they are checked after the
         // turn (tools.mjs), and a turn cut off by max_tokens runs no tool
         tools: tools.map(t => ({ ...t, eager_input_streaming: true })),
-        messages,
+        // the first message (attached files, the diagram) is the same on every
+        // step of the tool loop: cache it too
+        messages: messages.map((m, i) => i !== 0 || !Array.isArray(m.content) || !m.content.length ? m : {
+          ...m, content: m.content.map((b, j) => j === m.content.length - 1 ? { ...b, cache_control: { type: 'ephemeral' } } : b),
+        }),
         thinking: { type: 'adaptive' },
         output_config: { effort },
       };

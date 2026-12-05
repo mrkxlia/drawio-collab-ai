@@ -29,12 +29,14 @@ export function createMockProvider() {
   let calls = 0;
   return {
     name: 'mock',
+    accepts: { image: true, pdf: true },
     model: 'mock',
     async turn({ system, tools, messages, signal, onText }) {
       mockLog.push({ system, tools: tools.map(t => t.name), messages: JSON.parse(JSON.stringify(messages)) });
       if (mockLog.length > 20) mockLog.shift();
       const m = /\[\[mock:([A-Za-z0-9_-]+)\]\]/.exec(promptOf(messages));
-      const script = m && scripts.get(m[1]);
+      // no [[mock:name]] in the request: the script named _default (if any)
+      const script = scripts.get(m ? m[1] : '_default');
       // the step = number of assistant turns so far
       const step = messages.filter(x => x.role === 'assistant').length;
       const turn = script ? script[step] : { text: 'モックの応答です。' };

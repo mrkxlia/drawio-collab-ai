@@ -270,6 +270,18 @@
     upstream: 'AI 側でエラーが起きました。もう一度送ってください',
     bad_request: 'この依頼は処理できませんでした',
   };
+  // why the server refused attached files
+  const FILE_ERRORS = {
+    too_many_files: '添付できる資料は 5 個までです',
+    too_large: '資料が大きすぎます（合計 20MB まで）',
+    image_too_large: '画像が大きすぎます',
+    pdf_unsupported: 'この AI は PDF を読めません（Claude のみ対応）。画像にして添付してください',
+    old_office: '古い形式（.doc / .xls / .ppt）は読めません。.docx / .xlsx / .pptx で保存し直してください',
+    broken_file: '資料を開けませんでした（壊れているか、パスワード付きの可能性があります）',
+    unsupported_type: 'この形式の資料は読めません',
+  };
+  let aiFileLimits = { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true };
+  let aiFiles = []; // { name, bytes, data (base64) }
 
   try {
     const cfg = await fetch('/api/config', { cache: 'no-store' }).then(r => r.json());
@@ -277,6 +289,7 @@
       $('aiBtn').hidden = false;
       $('aiBtn').title = 'AI アシスタント（' + (cfg.ai.model || cfg.ai.provider) + '）';
       if (!view) $('aiForm').hidden = false;
+      if (cfg.ai.files) aiFileLimits = cfg.ai.files;
     }
   } catch { /* no AI */ }
 
@@ -329,6 +342,11 @@
       li.dataset.run = run;
       const ask = el('div', 'ai-ask');
       ask.append(el('span', 'who', (e && e.name) || ''), el('span', 'text', (e && e.text) || r.prompt || ''));
+      if (e && Array.isArray(e.files) && e.files.length) {
+        const ul = el('ul', 'ai-files');
+        for (const f of e.files) ul.append(el('li', '', '📎 ' + String(f.name || '')));
+        ask.append(ul);
+      }
       const ans = el('div', 'ai-answer');
       ans.append(el('span', 'who', 'AI'), el('span', 'text', ''), el('div', 'ai-status'), el('div', 'ai-actions'));
       li.append(ask, ans);
@@ -458,7 +476,7 @@
     }
   }
 
-  async function ask(prompt) {
+  async function ask(prompt, files = []) {
     const c = collab();
     const ctx = c && c.ai && c.ai.context();
     if (!ctx) { toast('図の準備ができていません。接続を確認してください', [], 'warn'); return; }
@@ -483,15 +501,24 @@
       const res = await fetch(`/api/rooms/${room}/ai?${q({ name })}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: aiCtrl.signal,
         body: JSON.stringify({ prompt, sid: mySid, history: history.slice(-6),
-          context: { text: ctx.text, ids: ctx.ids, selection: ctx.selection, pageName: ctx.pageName } }),
+          context: { text: ctx.text, ids: ctx.ids, selection: ctx.selection, pageName: ctx.pageName },
+          ...(files.length ? { attachments: files.map(f => ({ name: f.name, data: f.data })) } : {}) }),
       });
       if (res.status === 409) {
         const b = await res.json().catch(() => ({}));
         toast(b.by ? `${b.by} さんの AI 依頼が実行中です。終わってから送ってください` : 'AI が実行中です', [], 'warn');
         return;
       }
-      if (!res.ok) { toast(res.status === 403 ? 'この部屋では AI を使えません' : 'AI に依頼できませんでした', [], 'warn'); return; }
+      if (!res.ok) {
+        const b = await res.json().catch(() => ({}));
+        const msg = FILE_ERRORS[b.error] ? FILE_ERRORS[b.error] + (b.file ? `（${b.file}）` : '')
+          : res.status === 413 ? FILE_ERRORS.too_large
+          : res.status === 403 ? 'この部屋では AI を使えません' : 'AI に依頼できませんでした';
+        toast(msg, [], 'warn', 8000);
+        return;
+      }
       $('aiInput').value = '';
+      if (files.length) { aiFiles = aiFiles.filter(f => !files.includes(f)); renderAiFiles(); }
       let streamed = '';
       for await (const [ev, d] of events(res)) {
         if (ev === 'start') {
@@ -499,8 +526,8 @@
           const r = aiRuns.get(run) || {};
           Object.assign(r, { mine: true, token: d.token, ctx: ctx.ctx, prompt, state: r.state || 'running' });
           aiRuns.set(run, r);
-          runItem(run, { name, text: prompt });
-          setStatus(r, '考えています…');
+          runItem(run, { name, text: prompt, files: files.map(f => ({ name: f.name })) });
+          setStatus(r, files.length ? '資料を読んでいます…' : '考えています…');
         } else if (ev === 'text' && run) {
           streamed += d.t;
           setText(aiRuns.get(run), streamed.trim());
@@ -539,9 +566,131 @@
 
   $('aiForm').onsubmit = e => {
     e.preventDefault();
-    const prompt = $('aiInput').value.trim();
-    if (prompt && !aiCtrl) ask(prompt);
+    if (aiCtrl || aiFilesBusy) return;
+    const files = aiFiles.slice();
+    const prompt = $('aiInput').value.trim() || (files.length ? '添付した資料をもとに図を作って' : '');
+    if (prompt) ask(prompt, files);
   };
+
+  // ---------- attached files ----------
+  // Images are re-encoded in the browser when they are large (the model sees
+  // at most 2576 px on the long edge anyway); other files go as they are and
+  // the server reads them (Office files are turned into text there).
+  const IMAGE_MAX_EDGE = 2576;
+  let aiFilesBusy = 0;
+  const kb = n => n < 1024 * 1024 ? Math.max(1, Math.round(n / 1024)) + 'KB' : (n / 1024 / 1024).toFixed(1) + 'MB';
+  function renderAiFiles() {
+    const ul = $('aiFiles');
+    ul.replaceChildren();
+    aiFiles.forEach(f => {
+      const li = el('li');
+      li.title = f.name;
+      const x = el('button', '', '×');
+      x.type = 'button';
+      x.title = '外す';
+      x.setAttribute('aria-label', f.name + ' を外す');
+      x.onclick = () => { aiFiles = aiFiles.filter(g => g !== f); renderAiFiles(); };
+      li.append(el('span', 'name', f.name), el('span', 'size', kb(f.bytes)), x);
+      ul.append(li);
+    });
+  }
+  function base64Of(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result).slice(String(r.result).indexOf(',') + 1));
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(blob);
+    });
+  }
+  function loadImage(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('image')); };
+      img.src = url;
+    });
+  }
+  async function prepareImage(file) {
+    const img = await loadImage(file);
+    const w = img.naturalWidth || 1024, h = img.naturalHeight || 768;
+    const long = Math.max(w, h);
+    const limit = Math.min(aiFileLimits.imageBytes, 3.5 * 1024 * 1024);
+    if (/^image\/(png|jpeg|gif|webp)$/.test(file.type) && long <= IMAGE_MAX_EDGE && file.size <= limit) {
+      return { name: file.name, bytes: file.size, data: await base64Of(file) };
+    }
+    const s = Math.min(1, IMAGE_MAX_EDGE / long);
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * s));
+    c.height = Math.max(1, Math.round(h * s));
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff';
+    g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height);
+    const blobOf = (type, q) => new Promise(r => c.toBlob(r, type, q));
+    let blob = await blobOf('image/png');
+    let ext = '.png';
+    for (const q of [0.9, 0.75, 0.6]) {
+      if (blob && blob.size <= limit) break;
+      blob = await blobOf('image/jpeg', q);
+      ext = '.jpg';
+    }
+    if (!blob || blob.size > limit) throw new Error('too_large');
+    return { name: file.name.replace(/\.[^.]*$/, '') + ext, bytes: blob.size, data: await base64Of(blob) };
+  }
+  async function addAiFiles(list) {
+    if (view || $('aiForm').hidden) return;
+    aiFilesBusy++;
+    $('aiSend').disabled = true;
+    try {
+      for (const file of Array.from(list || [])) {
+        const name = file.name || 'pasted.png';
+        const ext = (/\.([^.]+)$/.exec(name) || [])[1] || '';
+        if (aiFiles.length >= aiFileLimits.max) { toast(FILE_ERRORS.too_many_files, [], 'warn'); break; }
+        let f;
+        try {
+          if (/^(doc|xls|ppt)$/i.test(ext)) throw new Error('old_office');
+          if ((file.type || '').startsWith('image/')) {
+            f = await prepareImage(new File([file], name, { type: file.type }));
+          } else if (/^pdf$/i.test(ext) || file.type === 'application/pdf') {
+            if (!aiFileLimits.pdf) throw new Error('pdf_unsupported');
+            f = { name, bytes: file.size, data: await base64Of(file) };
+          } else if (/^(docx|pptx|xlsx|txt|md|markdown|csv|tsv|json|xml|ya?ml|tf|hcl|ini|toml|log|drawio|puml|mmd|sql|sh)$/i.test(ext)) {
+            f = { name, bytes: file.size, data: await base64Of(file) };
+          } else throw new Error('unsupported_type');
+        } catch (err) {
+          toast((FILE_ERRORS[err.message] || '資料を読み込めませんでした') + `（${name}）`, [], 'warn', 8000);
+          continue;
+        }
+        const total = aiFiles.reduce((n, g) => n + g.bytes, 0) + f.bytes;
+        if (total > aiFileLimits.totalBytes) { toast(FILE_ERRORS.too_large + `（${name}）`, [], 'warn', 8000); continue; }
+        aiFiles.push(f);
+        renderAiFiles();
+      }
+    } finally {
+      aiFilesBusy--;
+      if (!aiCtrl) $('aiSend').disabled = false;
+    }
+  }
+  $('aiAttach').onclick = () => $('aiFile').click();
+  $('aiFile').onchange = () => { addAiFiles($('aiFile').files); $('aiFile').value = ''; };
+  $('aiInput').addEventListener('paste', e => {
+    const files = e.clipboardData && e.clipboardData.files;
+    if (files && files.length) { e.preventDefault(); addAiFiles(files); }
+  });
+  const aiPanel = $('ai');
+  aiPanel.addEventListener('dragover', e => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files') || $('aiForm').hidden) return;
+    e.preventDefault();
+    aiPanel.classList.add('drop');
+  });
+  aiPanel.addEventListener('dragleave', e => { if (!aiPanel.contains(e.relatedTarget)) aiPanel.classList.remove('drop'); });
+  aiPanel.addEventListener('drop', e => {
+    aiPanel.classList.remove('drop');
+    if (!e.dataTransfer || !e.dataTransfer.files.length) return;
+    e.preventDefault();
+    addAiFiles(e.dataTransfer.files);
+  });
   $('aiInput').addEventListener('keydown', e => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('aiForm').requestSubmit(); }
   });

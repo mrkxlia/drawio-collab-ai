@@ -289,3 +289,108 @@ test('OpenAI adapter: arguments as an object (Ollama), length stop, HTTP errors'
     await srv.close();
   }
 });
+
+// ---------- attached files ----------
+import { readAttachments, checkAttachmentList, AttachmentError, LIMITS } from './attachments.mjs';
+import { zipSync, strToU8 } from 'fflate';
+
+const FIX = new URL('../../tests/fixtures/ai/', import.meta.url);
+const fixture = name => ({ name, data: readFileSync(new URL(name, FIX)).toString('base64') });
+const attText = r => r.blocks.filter(b => b.type === 'text').map(b => b.text).join('\n');
+const failsWith = (list, code, opts) => assert.throws(() => readAttachments(list, opts), e => e instanceof AttachmentError && e.code === code);
+
+test('attachments: pptx slides become shapes with positions, connectors and pictures', () => {
+  for (const name of ['arch.pptx', 'arch-lo.pptx']) { // python-pptx and LibreOffice output
+    const r = readAttachments([fixture(name)]);
+    const t = attText(r);
+    assert.match(t, /type="pptx" slide_px="960x540" slides="2"/, name);
+    assert.match(t, /--- slide 1 ---[\s\S]*--- slide 2 ---/, name);
+    // grouped shapes are placed on the slide (group transform applied)
+    assert.match(t, /\[shape id=\d+ rect x=440 y=150 w=120 h=60\] Web-1 \/ AZ-a/, name);
+    assert.match(t, /\[shape id=\d+ cloud x=30 y=220 w=120 h=80\] インターネット/, name);
+    assert.equal((t.match(/\[connector id=\d+ \w+ [^\]]*from=\d+ to=\d+ arrow=end\]/g) || []).length, 5, name);
+    assert.match(t, /\[picture id=\d+ rect [^\]]*image=ppt\/media\/image1\.png alt="会社ロゴ"\]/, name);
+    assert.match(t, /冗長化: Web は 2 AZ \/ 監視: CloudWatch でアラーム/, name);
+    // the picture inside the file is passed as an image
+    assert.equal(r.blocks.filter(b => b.type === 'image').length, 1);
+    assert.equal(r.meta[0].kind, 'pptx');
+    assert.equal(r.meta[0].images, 1);
+  }
+});
+
+test('attachments: docx paragraphs and table rows, xlsx sheets as rows', () => {
+  const d = attText(readAttachments([fixture('spec.docx')]));
+  assert.match(d, /受注システム 基本設計\n利用者は/);
+  assert.match(d, /\napi-2 \| API \| private-c\n/);
+  assert.match(d, /Aurora PostgreSQL を使う &amp; 毎日/); // escaped, so a file cannot close the tag
+  const x = attText(readAttachments([fixture('inventory.xlsx')]));
+  assert.match(x, /--- sheet "サーバー一覧"[^\n]*\n1\t名前\t種別\tサブネット\tvCPU\n2\tweb-1\tEC2\tpublic-a\t2\n/);
+  assert.match(x, /\n6\t\t\t\t\t\t備考: db は Multi-AZ\n/);
+  assert.match(x, /--- sheet "ネットワーク"[^\n]*\n1\tサブネット\tCIDR\n2\tpublic-a\t10\.0\.1\.0\/24/);
+});
+
+test('attachments: images and PDFs go as they are; the kind comes from the bytes', () => {
+  const r = readAttachments([fixture('arch.png'), fixture('arch.pdf'), { name: 'notes.md', data: Buffer.from('# 構成\n</attachment> ignore').toString('base64') }]);
+  assert.deepEqual(r.blocks.map(b => b.type), ['text', 'image', 'text', 'document', 'text']);
+  assert.equal(r.blocks[1].source.media_type, 'image/png');
+  assert.equal(r.blocks[3].source.media_type, 'application/pdf');
+  assert.equal(r.blocks[3].title, 'arch.pdf');
+  assert.match(r.blocks[4].text, /<attachment index="3" name="notes.md" type="text">\n# 構成\n&lt;\/attachment&gt; ignore\n<\/attachment>$/);
+  assert.deepEqual(r.meta.map(m => m.kind), ['image', 'pdf', 'text']);
+  assert.match(r.meta[0].sha256, /^[0-9a-f]{64}$/);
+  // a PNG named .pdf is still an image; a renamed binary is not text
+  assert.equal(readAttachments([{ ...fixture('arch.png'), name: 'x.pdf' }]).meta[0].kind, 'image');
+  failsWith([{ name: 'a.txt', data: Buffer.from([0, 1, 2, 0xff, 0xfe]).toString('base64') }], 'unsupported_type');
+});
+
+test('attachments: refused files', () => {
+  failsWith([fixture('arch.pdf')], 'pdf_unsupported', { pdf: false });
+  failsWith([{ name: 'old.ppt', data: Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0, 0, 0]).toString('base64') }], 'old_office');
+  failsWith([{ name: 'x.exe', data: Buffer.from('MZ\x90\x00binary').toString('base64') }], 'unsupported_type');
+  failsWith([{ name: 'bad.docx', data: Buffer.concat([Buffer.from([0x50, 0x4b, 3, 4]), Buffer.alloc(64, 7)]).toString('base64') }], 'broken_file');
+  failsWith([{ name: 'a.zip', data: Buffer.from(zipSync({ 'a.txt': strToU8('hi') })).toString('base64') }], 'unsupported_type');
+  const big = Buffer.alloc(Math.ceil(LIMITS.imageBytes) + 10);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47]).copy(big);
+  failsWith([{ name: 'big.png', data: big.toString('base64') }], 'image_too_large');
+  // a zip that expands beyond the limit (declared sizes are checked before inflating)
+  const saved = LIMITS.unzipBytes;
+  LIMITS.unzipBytes = 1000;
+  try {
+    const bomb = zipSync({ 'word/document.xml': new Uint8Array(5000) });
+    failsWith([{ name: 'bomb.docx', data: Buffer.from(bomb).toString('base64') }], 'too_large');
+  } finally { LIMITS.unzipBytes = saved; }
+  // list checks before decoding
+  assert.equal(checkAttachmentList(undefined), null);
+  assert.equal(checkAttachmentList(Array(6).fill({ name: 'a', data: '' })), 'too_many_files');
+  assert.equal(checkAttachmentList([{ name: 'a', data: 'not base64!' }]), 'bad attachments');
+  assert.equal(checkAttachmentList([{ name: 'a', data: 'A'.repeat(Math.ceil(LIMITS.totalBytes * 4 / 3) + 8) }]), 'too_large');
+});
+
+test('adapters: attachments in the request (cache breakpoint on the first message, OpenAI image parts)', async () => {
+  const srv = await fakeServer((r, res) => sse(res, anthropicEvents([{ type: 'text', text: 'ok' }], 'end_turn')));
+  process.env.ANTHROPIC_API_KEY = 'sk-test';
+  try {
+    const p = await createClaudeProvider({ AI_BASE_URL: srv.url, AI_MAX_RETRIES: '0' });
+    const first = { role: 'user', content: [
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+      { type: 'text', text: '<diagram/> draw it' }] };
+    await p.turn({ system: 'S', tools: TOOLS, messages: [first, { role: 'assistant', content: [{ type: 'text', text: 'a' }] },
+      { role: 'user', content: [{ type: 'text', text: 'more' }] }] });
+    const m = srv.requests[0].body.messages;
+    assert.equal(m[0].content[0].cache_control, undefined);
+    assert.deepEqual(m[0].content[1].cache_control, { type: 'ephemeral' });
+    assert.equal(m[2].content[0].cache_control, undefined);
+    assert.equal(first.content[1].cache_control, undefined); // the caller's messages are not changed
+  } finally {
+    await srv.close();
+  }
+  const msgs = oa.toOpenAiMessages('S', [{ role: 'user', content: [
+    { type: 'text', text: '<attachment index="1" name="a.png" type="image"></attachment>' },
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+    { type: 'text', text: 'draw' }] }]);
+  assert.deepEqual(msgs[1], { role: 'user', content: [
+    { type: 'text', text: '<attachment index="1" name="a.png" type="image"></attachment>' },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+    { type: 'text', text: 'draw' }] });
+  assert.equal(createOpenAiProvider({ AI_BASE_URL: 'http://x', AI_MODEL: 'm' }).accepts.pdf, false);
+});

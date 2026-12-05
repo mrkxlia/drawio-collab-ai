@@ -77,6 +77,16 @@ iframe { flex: 1; border: 0; width: 100%; min-width: 0; }
   border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
 #aiForm .row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
 #aiForm .row .hint { flex: 1; }
+#ai.drop { outline: 3px dashed #7c3aed; outline-offset: -6px; }
+.ai-files { list-style: none; padding: 0; margin: 0 0 6px; display: flex; flex-wrap: wrap; gap: 4px; }
+.ai-files:empty { display: none; }
+.ai-files li { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 4px 2px 8px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--panel); font-size: 12px; }
+.ai-files li .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.ai-files li .size { color: var(--muted); }
+.ai-files li button { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 4px; font-size: 14px; line-height: 1; }
+#aiLog .ai-files { margin: 4px 0 0; }
+#aiLog .ai-files li { padding-right: 8px; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button:disabled { opacity: .5; cursor: default; }
 dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg);

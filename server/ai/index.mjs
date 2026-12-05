@@ -13,6 +13,7 @@ import path from 'node:path';
 import { TOOLS, checkEditCells } from './tools.mjs';
 import { searchShapes, shapeCount } from './shapes.mjs';
 import { SYSTEM_PROMPT } from './prompt.mjs';
+import { checkAttachmentList, readAttachments, AttachmentError, LIMITS } from './attachments.mjs';
 
 const MAX_STEPS_DEFAULT = 8;
 const CHAT_KEEP = 200;
@@ -105,12 +106,12 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     if (b.history != null && (!Array.isArray(b.history) || b.history.length > 12 ||
         b.history.some(h => !h || typeof h.text !== 'string' || h.text.length > 4000 || typeof h.name !== 'string'))) return 'bad history';
     if (b.sid != null && (typeof b.sid !== 'string' || !ID.test(b.sid))) return 'bad sid';
-    return null;
+    return checkAttachmentList(b.attachments);
   }
 
   const xmlText = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-  function firstMessage(b, name) {
+  function firstMessage(b, name, attached) {
     const c = b.context;
     let text = `<diagram page="${xmlText(c.pageName).replace(/"/g, '&quot;')}" cells="${Object.keys(c.ids).length}">\n` +
       c.text + '\n</diagram>\n';
@@ -119,7 +120,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       text += '<recent_chat>\n' + b.history.map(h => `${xmlText(h.name).slice(0, 60)}: ${xmlText(h.text)}`).join('\n') + '\n</recent_chat>\n';
     }
     text += `\nRequest from ${xmlText(name).slice(0, 60)}:\n${b.prompt}`;
-    return { role: 'user', content: [{ type: 'text', text }] };
+    // documents first, then the diagram and the request
+    return { role: 'user', content: [...attached, { type: 'text', text }] };
   }
 
   const textOf = content => content.filter(b => b.type === 'text').map(b => b.text).join('');
@@ -127,7 +129,15 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   // ---------- POST /api/rooms/:room/ai ----------
   async function run(req, res, { room, user, body }) {
     const bad = checkRequest(body);
-    if (bad) return sendJson(res, 400, { error: bad });
+    if (bad) return sendJson(res, bad === 'too_large' || bad === 'too_many_files' ? 413 : 400, { error: bad });
+    let attached = { blocks: [], meta: [] };
+    try {
+      attached = readAttachments(body.attachments, { pdf: !provider.accepts || provider.accepts.pdf !== false });
+    } catch (e) {
+      if (!(e instanceof AttachmentError)) throw e;
+      return sendJson(res, e.code === 'too_large' || e.code === 'image_too_large' ? 413 : 400, { error: e.code, file: e.file });
+    }
+    const files = attached.meta.map(m => ({ name: m.name, kind: m.kind, bytes: m.bytes }));
     if (busy.has(room)) {
       const other = runs.get(busy.get(room));
       return sendJson(res, 409, { error: 'busy', by: other ? other.name : null });
@@ -153,13 +163,13 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
 
     const known = new Map(Object.entries(body.context.ids));
     const ops = [];
-    const messages = [firstMessage(body, name)];
+    const messages = [firstMessage(body, name, attached.blocks)];
     const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     const toolCounts = {};
     let finalText = '', outcome = 'ok', error = null, steps = 0, stop = null;
 
     sse('start', { run: runId, token });
-    await publish(room, { ev: 'start', run: runId, name, text: body.prompt });
+    await publish(room, { ev: 'start', run: runId, name, text: body.prompt, ...(files.length ? { files } : {}) });
     try {
       for (steps = 1; steps <= maxSteps; steps++) {
         const turn = await provider.turn({
@@ -234,7 +244,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     await audit({ kind: 'run', run: runId, room, user: { sub: user.sub || null, name }, provider: provider.name, model: provider.model,
       ...(auditPrompts ? { prompt: body.prompt } : {}), prompt_chars: body.prompt.length,
       prompt_sha256: crypto.createHash('sha256').update(body.prompt).digest('hex'),
-      diagram_cells: known.size, steps: Math.min(steps, maxSteps), stop, usage, tools: toolCounts, ops: counts, outcome,
+      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), steps: Math.min(steps, maxSteps), stop, usage, tools: toolCounts, ops: counts, outcome,
       ...(error ? { error: error.code } : {}) });
     sse('done', {});
     open = false;
@@ -285,7 +295,10 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
 
   return {
     enabled: !!provider,
-    config: () => ({ enabled: !!provider, provider: provider ? provider.name : null, model: provider ? provider.model : null }),
+    config: () => ({ enabled: !!provider, provider: provider ? provider.name : null, model: provider ? provider.model : null,
+      // what the browser may attach (checked again here)
+      files: provider ? { max: LIMITS.files, totalBytes: LIMITS.totalBytes, imageBytes: LIMITS.imageBytes,
+        pdf: !provider.accepts || provider.accepts.pdf !== false } : null }),
     chat: async room => (await chatOf(room)).slice(-100),
     run, report, onLeave,
   };

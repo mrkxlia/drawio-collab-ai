@@ -29,7 +29,14 @@ function toOpenAiMessages(system, messages) {
         out.push({ role: 'tool', tool_call_id: b.tool_use_id, content: (b.is_error ? 'ERROR: ' : '') + content });
       }
       const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('\n\n');
-      if (text) out.push({ role: 'user', content: text });
+      const images = blocks.filter(b => b.type === 'image' && b.source && b.source.type === 'base64');
+      if (images.length) {
+        // OpenAI-style parts, in the original order
+        const parts = blocks.filter(b => b.type === 'text' || images.includes(b)).map(b => b.type === 'text'
+          ? { type: 'text', text: b.text }
+          : { type: 'image_url', image_url: { url: `data:${b.source.media_type};base64,${b.source.data}` } });
+        out.push({ role: 'user', content: parts });
+      } else if (text) out.push({ role: 'user', content: text });
     }
   }
   return out;
@@ -63,6 +70,8 @@ export function createOpenAiProvider(env, { fetchImpl = fetch } = {}) {
 
   return {
     name: 'openai',
+    // images as data URLs (the model must support vision); no PDF input
+    accepts: { image: true, pdf: false },
     model,
     async turn({ system, tools, messages, signal, onText }) {
       const headers = { 'content-type': 'application/json' };

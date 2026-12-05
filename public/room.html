@@ -40,9 +40,13 @@
     <ol id="aiLog" aria-live="polite"></ol>
     <form id="aiForm" hidden>
       <p class="hint" id="aiTarget"></p>
-      <textarea id="aiInput" rows="3" maxlength="4000" required
-        placeholder="例: ALB の後ろに EC2 を 2 台、その先に RDS を追加して"></textarea>
+      <ul id="aiFiles" class="ai-files" aria-label="添付した資料"></ul>
+      <textarea id="aiInput" rows="3" maxlength="4000"
+        placeholder="例: ALB の後ろに EC2 を 2 台、その先に RDS を追加して（資料はドラッグ＆ドロップ・貼り付けでも添付できます）"></textarea>
       <div class="row">
+        <button id="aiAttach" type="button" title="画像・PDF・Word / PowerPoint / Excel・テキストを添付">📎 資料</button>
+        <input id="aiFile" type="file" multiple hidden
+          accept="image/*,.pdf,.docx,.pptx,.xlsx,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.tf,.hcl,.drawio,.puml,.mmd,.sql">
         <span class="hint">Ctrl+Enter で送信</span>
         <button id="aiStop" type="button" hidden>停止</button>
         <button id="aiSend" type="submit" class="primary">送信</button>
