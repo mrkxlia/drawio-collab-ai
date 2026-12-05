@@ -94,6 +94,8 @@ npm start                     # http://localhost:8080
 
 ## 仕組み
 
+設計判断の記録（なぜそうしたか・何を捨てたか）は [docs/adr/](docs/adr/README.md) にあります。
+
 ```
 ブラウザ（room.html）
  └─ iframe: draw.io（embed モード、同一オリジン）
