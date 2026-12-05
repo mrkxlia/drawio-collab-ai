@@ -581,12 +581,31 @@ REVIEW B7 のとおり、draw.io は 2026 年にも格納型 XSS の CVE（CVE-2
 ### 14.3 できていないこと（次の段階）
 
 - 画像・PDF からの図起こし、見た目の自己チェック（VLM）、自動レイアウト、複数ページの編集、IaC 取り込み、AI ターン単位の取り消し、MCP 公開（2 章の「次」「将来」）
-- 実際のモデルでの品質評価（モックとアダプタの契約テストのみ。実キーでの動作確認はまだ）
-- Bedrock・Azure OpenAI・Ollama の実環境での確認（アダプタは偽サーバーでの契約テストのみ）
+- 実際のモデルでの品質の体系的な評価（下の 14.5 の 3 件だけ。評価用の依頼集はまだない）
+- Claude API 直・Claude 5 系・Azure OpenAI・Ollama の実環境での確認（アダプタは偽サーバーでの契約テストのみ）
+- 線のつなぎ方：同じ図形から出る複数の線が、出口の指定がないと 1 本に重なって見える（14.5 の 3 件目）。`exitX/entryX` を付けるよう指示するか、適用時に整える
 - 生成中の逐次表示（今は生成が終わってから提案をまとめてプレビュー）
 - 大きな図：1,500 セルを超えると選択範囲とその周りだけを渡す。概要モードと `get_cells` は未実装
 
 ### 14.4 テスト
 
-- `npm run test:unit`（`server/ai/ai.test.mjs`、12 件）：`edit_cells` の検査（危険なスタイル・ラベル・ID・件数）、カタログの全図形が検査を通ること、図形検索、Anthropic アダプタ（リクエストの形：`thinking: adaptive`・`output_config.effort`・`fallbacks: "default"` とベータヘッダー・system の `cache_control`・`eager_input_streaming`、テキストとツール引数の断片の結合、429 と中止の分類）、OpenAI 互換アダプタ（変換、断片の結合、Ollama 形式の引数、`length`、HTTP エラー）
+- `npm run test:unit`（`server/ai/ai.test.mjs`、13 件）：`edit_cells` の検査（危険なスタイル・ラベル・ID・件数）、カタログの全図形が検査を通ること、図形検索、Anthropic アダプタ（リクエストの形：`thinking: adaptive`・`output_config.effort`・`fallbacks: "default"` とベータヘッダー・system の `cache_control`・`eager_input_streaming`、テキストとツール引数の断片の結合、429 と中止の分類）、OpenAI 互換アダプタ（変換、断片の結合、Ollama 形式の引数、`length`、HTTP エラー）、Bedrock の呼び出し口の選択
 - `tests/e2e/12-ai.spec.mjs`（6 件）：README の表を参照
+
+### 14.5 実機での確認（Bedrock、2026-12-05）
+
+東京リージョン（`ap-northeast-1`）の利用者のアカウントで、アプリを起動し、ブラウザから依頼して適用まで行った。
+
+- 使えたモデル：`jp.anthropic.claude-sonnet-4-6`（InvokeModel）。同じアカウントで `anthropic.claude-sonnet-5-5`・`sonnet-5`・`opus-5-5` は InvokeModel で 403「not available for this account」、Mantle（`AnthropicBedrockMantle`）は 4.6 を含めて 404 だった。モデル一覧と `get-foundation-model-availability` では使える表示（`AUTHORIZED`）なので、一覧だけでは判断できない
+- そのため Bedrock の呼び出し口を選べるようにした（`AI_BEDROCK_ENDPOINT`。推論プロファイル ID なら自動で InvokeModel）。InvokeModel でも `thinking: adaptive`・`output_config.effort`・`eager_input_streaming`・`cache_control` はそのまま通った
+- 結果
+
+| 依頼 | 時間 | 呼び出し回数 | トークン（入力／出力） | 提案 |
+|---|---|---|---|---|
+| Web 3 層構成図を新規作成（VPC・サブネット・ALB・EC2×2・RDS 主／待機） | 94 秒 | 4 | 33k / 14k | 追加 16。アイコン・入れ子・AZ ごとの配置とも正しい |
+| 上に追記（ElastiCache、CloudFront と WAF） | 54 秒 | 3 | 16k / 6k | 追加 8・変更 4。既存のサブネットを下へずらして VPC を広げた |
+| ALB → EC2×2 → RDS（空の図に） | 12 秒 | ― | ― | 追加 8。ALB から 2 台への線が途中で重なる |
+
+- 見つけて直したこと：返答が Markdown で書かれ、チャットに `**` が出ていた。返答に内部の ID（`c16`）が出ていた。システムプロンプトに「プレーンテキスト、図形はラベルで呼ぶ」を加えて解消（3 件目で確認）
+- 費用の目安：上の 3 件で約 0.6 ドル（Sonnet 4.6 の単価で概算）
+

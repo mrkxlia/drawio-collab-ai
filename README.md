@@ -54,6 +54,7 @@ npm start                     # http://localhost:8080
 | `AI_MODEL` | `claude-sonnet-5-5`（bedrock は `anthropic.claude-sonnet-5-5`） | モデル。`openai` では必須 |
 | `AI_EFFORT` | `medium` | 考える深さ（`low`〜`max`。Claude のみ） |
 | `AWS_REGION`（または `AI_AWS_REGION`） | ― | `bedrock` のリージョン。資格情報は AWS の標準の順（IAM ロール・プロファイル・環境変数） |
+| `AI_BEDROCK_ENDPOINT` | モデル ID が `jp.` `global.` `us.` などで始まれば `invoke`、それ以外は `mantle` | `bedrock` の呼び出し口。`mantle`（Bedrock の Messages API）／`invoke`（InvokeModel。推論プロファイル ID はこちらでだけ使えます） |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_API_KEY_HEADER` | ― / ― / `authorization` | `openai` の接続先（例 `http://localhost:11434/v1`）とキー。Azure OpenAI は `AI_API_KEY_HEADER=api-key` |
 | `AI_MAX_TOKENS` / `AI_MAX_STEPS` | 32000 / 8 | 1 回の出力の上限／1 依頼でのモデル呼び出し回数の上限 |
 | `AI_FALLBACKS` | 1 | Claude API で安全上の理由で断られたとき、別モデルで続ける（サーバー側フォールバック）。`0` で無効 |
@@ -62,6 +63,7 @@ npm start                     # http://localhost:8080
 - 監査ログ：`DATA_DIR/audit/ai-YYYYMMDD.jsonl`（誰が・どの部屋で・依頼文・モデル・トークン数・提案の件数・適用したか取りやめたか）。図の内容と API キーは記録しません
 - チャット：`DATA_DIR/ai/chat/<room>.jsonl`（部屋ごとに直近 200 件）
 - 社内のプロキシ経由で外に出る場合は、Node.js 24 以上で `NODE_USE_ENV_PROXY=1` と `HTTPS_PROXY` を設定します（未検証）
+- Bedrock の実機確認（2026-12-05、東京リージョン）：`AI_PROVIDER=bedrock AWS_REGION=ap-northeast-1 AI_MODEL=jp.anthropic.claude-sonnet-4-6` で提案・プレビュー・適用まで動きました。同じアカウントでも Claude 5 系（`sonnet-5-5` など）は「not available for this account」で使えないことがあり、Mantle の呼び出し口が使えないこともあります。その場合は使えるモデルの推論プロファイル ID を `AI_MODEL` に指定してください。確認には `aws bedrock list-inference-profiles` が使えます
 - Docker イメージには Bedrock 用の AWS SDK（任意の依存）も入ります。不要なら Dockerfile の `npm ci` に `--omit=optional` を付けると小さくなります
 - draw.io を更新したら `npm run build-shapes` で図形カタログを作り直します（Chrome が必要）
 - 設計と、next-ai-draw-io との比較は [docs/AI-DESIGN.md](docs/AI-DESIGN.md) にあります
@@ -259,7 +261,7 @@ draw.io の内部 API はリリースごとに変わることがあり、公式�
 | 消失範囲 | 対応 | 連番を振った op は中継と同時に `DATA_DIR/oplog/` に追記し、再起動時に復元します（09 でテスト）。追記は中継を待たないため、落ちる直前の数ミリ秒分は失われ得ます。op ログと版の履歴は `STORAGE=graph` でも `DATA_DIR` に置くので、コンテナでは永続ボリュームが必要です |
 | draw.io の更新 | 運用 | draw.io は 2026 年にも格納型 XSS の CVE が出ています。リアルタイム同期では細工した図形が全員に即座に届くので、最新版への追従が前提です（上の手順とテストで更新を安全にしています） |
 | 監査ログ | 一部 | AI の利用（誰が・何を頼み・適用したか）は `DATA_DIR/audit/` に記録します。図の編集そのものは、op ログがスナップショット保存のたびに切り詰められるので監査には使えません。誰がいつ編集したかを残すなら別途記録が必要です |
-| AI | 一部 | 実際のモデル（Claude API・Bedrock・Azure OpenAI・Ollama）での動作と提案の品質は未確認です（テストは台本で動くモデルと偽のサーバーで実施）。ALB 越しの SSE（ストリーミング）も未実測です |
+| AI | 一部 | Bedrock の Claude Sonnet 4.6 では実機で動作を確認しました（AWS 構成図の新規作成と追記、各 10〜90 秒）。Claude API 直・Claude 5 系・Azure OpenAI・Ollama は未確認です（テストは台本で動くモデルと偽のサーバーで実施）。提案の品質の体系的な評価と、ALB 越しの SSE（ストリーミング）の実測もまだです |
 | 容量 | 未計測 | 1 プロセスで何人・何図形まで耐えるかは未計測です |
 
 ## 既知の制限

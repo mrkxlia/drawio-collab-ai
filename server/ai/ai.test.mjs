@@ -211,6 +211,17 @@ test('Anthropic adapter: errors are classified without upstream text', async () 
   }
 });
 
+test('Bedrock adapter: endpoint follows the model id (inference profiles need InvokeModel)', async () => {
+  const mk = env => createClaudeProvider({ AWS_REGION: 'ap-northeast-1', ...env }, { bedrock: true });
+  assert.equal((await mk({})).endpoint, 'mantle');
+  assert.equal((await mk({})).model, 'anthropic.claude-sonnet-5-5');
+  assert.equal((await mk({ AI_MODEL: 'jp.anthropic.claude-sonnet-4-6' })).endpoint, 'invoke');
+  assert.equal((await mk({ AI_MODEL: 'global.anthropic.claude-sonnet-5-5' })).endpoint, 'invoke');
+  assert.equal((await mk({ AI_MODEL: 'anthropic.claude-sonnet-5-5', AI_BEDROCK_ENDPOINT: 'invoke' })).endpoint, 'invoke');
+  await assert.rejects(mk({ AI_BEDROCK_ENDPOINT: 'x' }), /mantle or invoke/);
+  await assert.rejects(createClaudeProvider({}, { bedrock: true }), /AWS_REGION/);
+});
+
 // ---------- OpenAI-compatible adapter ----------
 test('OpenAI adapter: message conversion', () => {
   const msgs = oa.toOpenAiMessages('SYS', [

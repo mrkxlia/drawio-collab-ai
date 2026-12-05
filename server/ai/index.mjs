@@ -40,7 +40,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     log('AI disabled:', e.message);
     provider = null;
   }
-  if (provider) log(`AI enabled: provider=${provider.name} model=${provider.model} shapes=${shapeCount()}`);
+  if (provider) log(`AI enabled: provider=${provider.name} model=${provider.model}${provider.endpoint ? ` endpoint=${provider.endpoint}` : ''} shapes=${shapeCount()}`);
 
   const maxSteps = Number(env.AI_MAX_STEPS || MAX_STEPS_DEFAULT);
   const auditPrompts = env.AI_AUDIT_PROMPTS !== '0';

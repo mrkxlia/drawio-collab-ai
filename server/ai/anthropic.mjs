@@ -8,7 +8,7 @@
 
 export async function createClaudeProvider(env, { bedrock = false } = {}) {
   const { default: Anthropic } = await import('@anthropic-ai/sdk');
-  let client;
+  let client, endpoint = null;
   if (bedrock) {
     let mod;
     try { mod = await import('@anthropic-ai/bedrock-sdk'); } catch {
@@ -16,8 +16,15 @@ export async function createClaudeProvider(env, { bedrock = false } = {}) {
     }
     const region = env.AI_AWS_REGION || env.AWS_REGION;
     if (!region) throw new Error('AI_PROVIDER=bedrock needs AWS_REGION (or AI_AWS_REGION)');
-    // credentials: the AWS default chain (IAM role, profile, env)
-    client = new mod.AnthropicBedrockMantle({ awsRegion: region, maxRetries: 2 });
+    // credentials: the AWS default chain (IAM role, profile, env).
+    // Two endpoints: Mantle (the Messages API on Bedrock) and InvokeModel.
+    // Inference-profile ids (jp./global./us. ... or an ARN) only work on
+    // InvokeModel, and some accounts only have InvokeModel access.
+    endpoint = env.AI_BEDROCK_ENDPOINT
+      || (/^(global|us|us-gov|eu|apac|jp|au|ca)\.|^arn:/.test(env.AI_MODEL || '') ? 'invoke' : 'mantle');
+    if (endpoint !== 'mantle' && endpoint !== 'invoke') throw new Error('AI_BEDROCK_ENDPOINT must be mantle or invoke');
+    const Client = endpoint === 'invoke' ? mod.AnthropicBedrock : mod.AnthropicBedrockMantle;
+    client = new Client({ awsRegion: region, maxRetries: 2 });
   } else {
     // ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN, or an `ant auth login` profile) from the environment
     client = new Anthropic({
@@ -36,6 +43,7 @@ export async function createClaudeProvider(env, { bedrock = false } = {}) {
   return {
     name: bedrock ? 'bedrock' : 'anthropic',
     model,
+    endpoint, // bedrock only: 'mantle' or 'invoke'
     async turn({ system, tools, messages, signal, onText }) {
       const params = {
         model,
