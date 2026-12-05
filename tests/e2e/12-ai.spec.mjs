@@ -50,6 +50,27 @@ test('a proposal is a preview until approved, then everybody gets it as one undo
   // the preview is shown, nothing is in the diagram yet
   await expect(A.frame.locator('.collab-ai-preview')).toBeVisible();
   expect(await A.frame.evaluate(() => window.__collab.ui.editor.graph.model.getCell('x') === undefined)).toBe(true);
+  // the preview can be maximized (and back); the drawing is fitted again
+  const pv = A.frame.locator('.collab-ai-preview');
+  const small = await pv.boundingBox();
+  const shapeBox = () => A.frame.locator('.collab-ai-preview svg > g').first().boundingBox();
+  const iconSmall = await shapeBox();
+  await pv.locator('button.collab-ai-preview-size', { hasText: '最大化' }).click();
+  await expect(pv).toHaveAttribute('data-big', '1');
+  const big = await pv.boundingBox();
+  expect(big.width).toBeGreaterThan(small.width + 100);
+  expect(big.height).toBeGreaterThan(small.height + 50);
+  expect((await shapeBox()).width).toBeGreaterThanOrEqual(iconSmall.width);
+  // the wheel zooms in, a double click fits again
+  await pv.hover({ position: { x: 200, y: 200 } });
+  const fitted = (await shapeBox()).width;
+  await A.page.mouse.wheel(0, -100);
+  await expect.poll(async () => (await shapeBox()).width).toBeGreaterThan(fitted * 1.1);
+  await pv.dblclick({ position: { x: 200, y: 200 } });
+  await expect.poll(async () => Math.round((await shapeBox()).width)).toBe(Math.round(fitted));
+  await pv.locator('button.collab-ai-preview-size', { hasText: '縮小' }).click();
+  await expect(pv).toHaveAttribute('data-big', '0');
+  expect((await pv.boundingBox()).width).toBeCloseTo(small.width, 0);
   expect(await cellCount(A)).toBe(0);
   expect(await cellCount(B)).toBe(0);
   // bob sees the request and that alice decides

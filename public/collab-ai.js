@@ -47,6 +47,8 @@
     var outlines = {};      // run -> { page, items: [[id, color]], timer }
     var highlights = [];
     var preview = null;
+    var previewBig = false; // maximized; kept for the next preview
+    try { previewBig = localStorage.getItem('collab-ai-preview-big') === '1'; } catch (e) { /* ignore */ }
 
     // ---------- helpers ----------
     function findPage(pages, id) {
@@ -338,7 +340,41 @@
       if (!preview) return;
       try { preview.graph.destroy(); } catch (e) { /* ignore */ }
       if (preview.el.parentNode) preview.el.parentNode.removeChild(preview.el);
+      window.removeEventListener('resize', preview.onResize);
       preview = null;
+    }
+
+    var PREVIEW_SIZE = 'right:12px;bottom:12px;width:min(60vw,900px);height:min(70vh,720px);';
+    var PREVIEW_BIG = 'right:12px;bottom:12px;width:calc(100vw - 24px);height:calc(100vh - 24px);';
+    function sizePreview() {
+      if (!preview) return;
+      var st = preview.el.style, box = previewBig ? PREVIEW_BIG : PREVIEW_SIZE;
+      box.split(';').forEach(function (d) {
+        var i = d.indexOf(':');
+        if (i > 0) st.setProperty(d.slice(0, i), d.slice(i + 1));
+      });
+      preview.el.setAttribute('data-big', previewBig ? '1' : '0');
+      preview.big.textContent = previewBig ? '縮小' : '最大化';
+      preview.big.title = previewBig ? '元の大きさに戻す' : 'draw.io の画面いっぱいに広げる（見出しのダブルクリックでも切り替え）';
+      fitPreview();
+    }
+    // fit (never above 100 %)
+    function fitPreview() {
+      var g = preview.graph, box = preview.box;
+      var bounds = g.getGraphBounds();
+      var cw = box.clientWidth || 400, ch = box.clientHeight || 300;
+      if (bounds.width > 0 && bounds.height > 0) {
+        var t = g.view.translate, s0 = g.view.scale;
+        // graph bounds are in screen units: back to model units first
+        var bx = bounds.x / s0 - t.x, by = bounds.y / s0 - t.y, bw = bounds.width / s0, bh = bounds.height / s0;
+        var s = Math.min(1, (cw - 24) / bw, (ch - 24) / bh);
+        g.view.scaleAndTranslate(s, (cw / s - bw) / 2 - bx, (ch / s - bh) / 2 - by);
+      }
+    }
+    function togglePreviewSize() {
+      previewBig = !previewBig;
+      try { localStorage.setItem('collab-ai-preview-big', previewBig ? '1' : '0'); } catch (e) { /* ignore */ }
+      sizePreview();
     }
 
     function showPreview(runId, p) {
@@ -346,11 +382,12 @@
       var el = document.createElement('div');
       el.className = 'collab-ai-preview';
       el.setAttribute('data-run', runId);
-      el.style.cssText = 'position:fixed;right:12px;bottom:12px;width:min(46vw,640px);height:min(52vh,460px);z-index:9;' +
+      el.style.cssText = 'position:fixed;z-index:9;' +
         'background:#fff;color:#1f2328;border:2px solid #7c3aed;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.25);' +
         'display:flex;flex-direction:column;overflow:hidden;font:12px system-ui,sans-serif;';
       var head = document.createElement('div');
-      head.style.cssText = 'display:flex;gap:10px;align-items:center;padding:6px 10px;background:#f3e8ff;border-bottom:1px solid #d8b4fe;';
+      head.style.cssText = 'display:flex;gap:10px;align-items:center;padding:6px 10px;background:#f3e8ff;border-bottom:1px solid #d8b4fe;user-select:none;';
+      head.ondblclick = function (e) { if (e.target.tagName !== 'BUTTON') togglePreviewSize(); };
       var title = document.createElement('strong');
       title.textContent = 'AI の提案（プレビュー・まだ反映されていません）';
       head.appendChild(title);
@@ -363,6 +400,12 @@
       var spacer = document.createElement('span');
       spacer.style.flex = '1';
       head.appendChild(spacer);
+      var big = document.createElement('button');
+      big.type = 'button';
+      big.className = 'collab-ai-preview-size';
+      big.style.cssText = 'border:1px solid #c4b5fd;background:#fff;border-radius:4px;padding:1px 8px;font:inherit;cursor:pointer;';
+      big.onclick = togglePreviewSize;
+      head.appendChild(big);
       var x = document.createElement('button');
       x.type = 'button';
       x.textContent = '×';
@@ -407,14 +450,41 @@
       } finally {
         pm.endUpdate();
       }
-      // fit (never above 100 %)
-      var bounds = g.getGraphBounds();
-      var cw = box.clientWidth || 400, ch = box.clientHeight || 300;
-      if (bounds.width > 0 && bounds.height > 0) {
-        var s = Math.min(1, (cw - 24) / bounds.width, (ch - 24) / bounds.height);
-        g.view.scaleAndTranslate(s, (cw / s - bounds.width) / 2 - bounds.x, (ch / s - bounds.height) / 2 - bounds.y);
-      }
-      preview = { el: el, graph: g, run: runId };
+      // wheel: zoom around the pointer; drag: pan; double click: fit again
+      var hint = document.createElement('div');
+      hint.textContent = 'ホイールで拡大・縮小／ドラッグで移動／ダブルクリックで全体';
+      hint.style.cssText = 'position:absolute;left:8px;bottom:6px;color:#6b7280;background:rgba(255,255,255,.85);padding:1px 6px;border-radius:3px;pointer-events:none;';
+      box.appendChild(hint);
+      box.style.cursor = 'grab';
+      box.addEventListener('wheel', function (e) {
+        e.preventDefault();
+        var r = box.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
+        var v = g.view, s0 = v.scale, t = v.translate;
+        var s1 = Math.max(0.05, Math.min(4, s0 * (e.deltaY < 0 ? 1.2 : 1 / 1.2)));
+        v.scaleAndTranslate(s1, px / s1 - (px / s0 - t.x), py / s1 - (py / s0 - t.y));
+      }, { passive: false });
+      box.addEventListener('mousedown', function (e) {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        var sx = e.clientX, sy = e.clientY, t0 = g.view.translate, tx = t0.x, ty = t0.y;
+        box.style.cursor = 'grabbing';
+        function move(ev) {
+          var sc = g.view.scale;
+          g.view.setTranslate(tx + (ev.clientX - sx) / sc, ty + (ev.clientY - sy) / sc);
+        }
+        function up() {
+          box.style.cursor = 'grab';
+          document.removeEventListener('mousemove', move);
+          document.removeEventListener('mouseup', up);
+        }
+        document.addEventListener('mousemove', move);
+        document.addEventListener('mouseup', up);
+      });
+      box.addEventListener('dblclick', function () { fitPreview(); });
+
+      preview = { el: el, graph: g, box: box, big: big, run: runId, onResize: function () { fitPreview(); } };
+      window.addEventListener('resize', preview.onResize);
+      sizePreview();
     }
 
     // ---------- outlines on the canvas (everybody) ----------
