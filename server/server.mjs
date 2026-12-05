@@ -12,6 +12,8 @@ import { createStorage, assertRoomId } from './storage.mjs';
 import { OpLog, History } from './persist.mjs';
 import { createAccess } from './access.mjs';
 import { validateMessage, RateLimiter } from './validate.mjs';
+import { createAi } from './ai/index.mjs';
+import { setMockScript, mockLog } from './ai/mock.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT || 8080);
@@ -47,6 +49,9 @@ const oplog = new OpLog(DATA_DIR);
 const history = new History(DATA_DIR);
 const access = await createAccess(process.env, DATA_DIR);
 const rooms = new Map();
+// AI chat (off unless AI_PROVIDER or ANTHROPIC_API_KEY is set, see README)
+const ai = await createAi(process.env, { dataDir: DATA_DIR, log, testHooks: TEST_HOOKS,
+  broadcast: (roomId, msg) => { const r = rooms.get(roomId); if (r) r.broadcast(msg); } });
 let refuseUntil = 0; // test hook: simulate an outage
 let denyUntil = 0;   // test hook: simulate an expired login session
 
@@ -211,7 +216,7 @@ async function route(req, res) {
   let p;
   try { p = decodeURIComponent(url.pathname); } catch { res.writeHead(400); return res.end(); }
 
-  if (TEST_HOOKS && p.startsWith('/__test/')) return testHook(p, url, res);
+  if (TEST_HOOKS && p.startsWith('/__test/')) return testHook(p, url, res, req);
 
   if (p === '/') return sendFile(req, res, path.join(PUBLIC_DIR, 'index.html'));
   if (/^\/r\/[A-Za-z0-9_-]{1,64}$/.test(p)) return sendFile(req, res, path.join(PUBLIC_DIR, 'room.html'));
@@ -240,11 +245,46 @@ function json(res, status, body) {
 // Origin on POST; a missing or foreign Origin is refused.
 const sameOrigin = req => originAllowed(req);
 
+// JSON request body, at most `limit` bytes (null when too large or invalid).
+function readJson(req, limit) {
+  return new Promise(resolve => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', c => {
+      size += c.length;
+      if (size > limit) { resolve(null); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { resolve(null); }
+    });
+    req.on('error', () => resolve(null));
+  });
+}
+
 async function api(req, res, p, url) {
   const id = await identify(req, url);
   if (p === '/api/me') return id ? json(res, 200, { name: id.name }) : json(res, 401, {});
   if (!id) return json(res, 401, { error: 'unauthorized' });
-  if (p === '/api/config') return json(res, 200, { access: access.mode });
+  if (p === '/api/config') return json(res, 200, { access: access.mode, ai: ai.config() });
+
+  // /api/rooms/<room>/ai[/chat | /<run>]: AI chat of the room
+  const mai = /^\/api\/rooms\/([A-Za-z0-9_-]{1,64})\/ai(?:\/([A-Za-z0-9_-]{1,64}))?$/.exec(p);
+  if (mai) {
+    if (!ai.enabled) return json(res, 404, { error: 'AI is not enabled' });
+    const role = access.role(mai[1], url.searchParams);
+    if (!role) return json(res, 403, { error: 'forbidden' });
+    // anyone in the room may read the chat
+    if (mai[2] === 'chat' && req.method === 'GET') return json(res, 200, { entries: await ai.chat(mai[1]) });
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' });
+    if (!sameOrigin(req)) return json(res, 403, { error: 'forbidden' });
+    // viewers (view links) cannot use the AI
+    if (role !== 'edit' || url.searchParams.get('view') === '1') return json(res, 403, { error: 'read only' });
+    const body = await readJson(req, mai[2] ? 256 * 1024 : 4 * 1024 * 1024);
+    if (!body) return json(res, 413, { error: 'body too large or not JSON' });
+    if (!mai[2]) return ai.run(req, res, { room: mai[1], user: id, body });
+    return ai.report(req, res, { room: mai[1], runId: mai[2], user: id, body });
+  }
 
   // POST /api/rooms -> a new room with a random name and its links
   if (p === '/api/rooms' && req.method === 'POST') {
@@ -365,6 +405,7 @@ async function onConnection(ws, roomId, id, url, role) {
   early.splice(0).forEach(handle);
   ws.on('close', () => {
     room.leave(sid);
+    ai.onLeave(roomId, sid);
     log('leave', roomId, sid, 'clients=' + room.clients.size);
     if (room.clients.size === 0) {
       room.flush({ final: true });
@@ -388,8 +429,15 @@ setInterval(() => {
 }, 15000).unref();
 
 // ---------- test hooks (COLLAB_TEST_HOOKS=1 only) ----------
-function testHook(p, url, res) {
+async function testHook(p, url, res, req) {
   const room = rooms.get(url.searchParams.get('room') || '');
+  if (p === '/__test/ai-script') {
+    // script for the mock model (AI_PROVIDER=mock), see server/ai/mock.mjs
+    setMockScript(url.searchParams.get('name'), await readJson(req, 4 * 1024 * 1024));
+  } else if (p === '/__test/ai-last') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(mockLog[mockLog.length - 1] || null));
+  }
   if (p === '/__test/drop') {
     // close every socket of the room and refuse reconnects for ms
     refuseUntil = Date.now() + Number(url.searchParams.get('ms') || 0);

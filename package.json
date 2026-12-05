@@ -8,12 +8,18 @@
     "fetch-drawio": "node scripts/fetch-drawio.mjs",
     "start": "node server/server.mjs",
     "test": "playwright test",
-    "test:scale": "E2E_SCALE=1 playwright test 11-scale"
+    "test:scale": "E2E_SCALE=1 playwright test 11-scale",
+    "test:unit": "node --test 'server/**/*.test.mjs'",
+    "build-shapes": "node scripts/build-shapes.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0",
     "ws": "^8.18.0"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0"
+  },
+  "optionalDependencies": {
+    "@anthropic-ai/bedrock-sdk": "^1.2.1"
   }
 }

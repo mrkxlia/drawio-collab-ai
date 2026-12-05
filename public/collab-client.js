@@ -26,7 +26,7 @@
   var NAME = urlParams.name || 'guest';
   var KEY = urlParams.k || '';
   var api = window.__collab = { state: 'loading', peers: [], seq: 0, pending: 0, cursors: {},
-    viewOnly: urlParams.view === '1', following: null, lost: [] };
+    viewOnly: urlParams.view === '1', following: null, lost: [], hooks: {} };
 
   (function waitForDraw() {
     if (window.Draw && typeof window.Draw.loadPlugin === 'function') {
@@ -655,6 +655,11 @@
             case 'view': onView(msg); break;
             case 'history': post({ collab: 'history' }); break;
             case 'version': post({ collab: 'version', ok: msg.ok, version: msg.version }); break;
+            case 'ai':
+              // shared AI chat (collab-ai.js draws the outlines, room.js the chat)
+              post({ collab: 'ai', msg: msg });
+              if (api.hooks.ai) api.hooks.ai(msg);
+              break;
             case 'resync': resync('server: state differs from other clients'); break;
             case 'outdated': outdated = true; api.state = 'outdated'; graph.setEnabled(false); emit(); break;
           }
@@ -843,6 +848,7 @@
         placeCursor(remotes[sid]);
         placeSelection(remotes[sid]);
       }
+      if (api.hooks.refresh) api.hooks.refresh();
     }
     graph.view.addListener(mxEvent.SCALE_AND_TRANSLATE, refreshOverlays);
     graph.view.addListener(mxEvent.SCALE, refreshOverlays);
@@ -971,6 +977,11 @@
     };
     api.exportXml = function () { return mxUtils.getXml(ui.getXmlFileData(true, false, true)); };
     api.flush = flushLocal;
+
+    // For collab-ai.js (same page, loaded after this file).
+    api.internal = { ui: ui, file: file, graph: graph, flushLocal: flushLocal, cellIndex: cellIndex,
+      mergeStyle: mergeStyle, parseStyle: parseStyle, isReady: function () { return ready; },
+      currentPageId: currentPageId, post: post };
 
     connect();
   }

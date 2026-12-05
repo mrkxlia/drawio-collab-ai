@@ -13,6 +13,7 @@
   <span id="state" data-s="loading">読み込み中</span>
   <span id="peers" aria-label="参加者"></span>
   <button id="share" type="button" hidden>共有</button>
+  <button id="aiBtn" type="button" aria-expanded="false" hidden>AI</button>
   <button id="historyBtn" type="button" aria-expanded="false">履歴</button>
   <button id="export" type="button">.drawio をダウンロード</button>
 </header>
@@ -29,6 +30,24 @@
     </form>
     <p class="hint">自動の版は変更中に一定間隔で保存されます。名前を付けた版は消えません。</p>
     <ol id="versions"></ol>
+  </aside>
+  <aside id="ai" hidden aria-label="AI チャット">
+    <div class="panel-head">
+      <strong>AI アシスタント</strong>
+      <button id="aiClose" type="button" aria-label="閉じる">×</button>
+    </div>
+    <p class="hint" id="aiHint">図の作成や変更を頼めます。AI の変更は、依頼した人が確認してから図に反映されます。このチャットは部屋の全員に見えます。</p>
+    <ol id="aiLog" aria-live="polite"></ol>
+    <form id="aiForm" hidden>
+      <p class="hint" id="aiTarget"></p>
+      <textarea id="aiInput" rows="3" maxlength="4000" required
+        placeholder="例: ALB の後ろに EC2 を 2 台、その先に RDS を追加して"></textarea>
+      <div class="row">
+        <span class="hint">Ctrl+Enter で送信</span>
+        <button id="aiStop" type="button" hidden>停止</button>
+        <button id="aiSend" type="submit" class="primary">送信</button>
+      </div>
+    </form>
   </aside>
 </main>
 <dialog id="shareDialog">

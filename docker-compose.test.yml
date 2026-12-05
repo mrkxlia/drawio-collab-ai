@@ -17,6 +17,8 @@ services:
       COLLAB_TEST_HOOKS: "1"
       MAX_CLIENTS_PER_ROOM: "20"
       HISTORY_INTERVAL_SEC: "1"
+      AI_PROVIDER: mock
+      ANTHROPIC_API_KEY: sk-ant-test-SECRET-never-sent
     volumes:
       - test-data:/data
     healthcheck:
@@ -37,6 +39,7 @@ services:
       COLLAB_TEST_HOOKS: "1"
       ACCESS_MODE: link
       ROOM_SECRET: test-secret
+      AI_PROVIDER: mock
     volumes:
       - test-data-link:/data
     healthcheck:

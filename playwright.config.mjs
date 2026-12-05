@@ -28,13 +28,15 @@ export default defineConfig({
     url: `http://localhost:${PORT}/healthz`,
     reuseExistingServer: false,
     env: { PORT: String(PORT), COLLAB_TEST_HOOKS: '1', DATA_DIR: 'test-data', MAX_CLIENTS_PER_ROOM: '20',
-      HISTORY_INTERVAL_SEC: '1' },
+      HISTORY_INTERVAL_SEC: '1',
+      // scripted model (server/ai/mock.mjs); the key must never reach a browser (12-ai)
+      AI_PROVIDER: 'mock', ANTHROPIC_API_KEY: 'sk-ant-test-SECRET-never-sent' },
   }, {
     // second server with capability links (ACCESS_MODE=link), see 10-access
     command: 'node server/server.mjs',
     url: `http://localhost:${PORT + 2}/healthz`,
     reuseExistingServer: false,
     env: { PORT: String(PORT + 2), COLLAB_TEST_HOOKS: '1', DATA_DIR: 'test-data-link',
-      ACCESS_MODE: 'link', ROOM_SECRET: 'test-secret' },
+      ACCESS_MODE: 'link', ROOM_SECRET: 'test-secret', AI_PROVIDER: 'mock' },
   }],
 });

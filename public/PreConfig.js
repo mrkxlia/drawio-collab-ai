@@ -12,3 +12,4 @@ window.DRAWIO_CONFIG = {
 // draw.io's own sync stays off: the room server handles realtime sync
 urlParams['sync'] = 'manual';
 mxscript('/collab/collab-client.js');
+mxscript('/collab/collab-ai.js');
