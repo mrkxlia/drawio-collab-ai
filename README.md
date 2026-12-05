@@ -15,7 +15,7 @@ Node.js 20 以上と git が必要です。
 
 ```bash
 npm install
-npm run fetch-drawio          # draw.io v32.7.7 を ./drawio-webapp に取得（約140MB）
+npm run fetch-drawio          # DRAWIO_VERSION に書いた版の draw.io を ./drawio-webapp に取得（約140MB）
 npm start                     # http://localhost:8080
 ```
 
@@ -70,7 +70,7 @@ npm start                     # http://localhost:8080
 - 社内のプロキシ経由で外に出る場合は、Node.js 24 以上で `NODE_USE_ENV_PROXY=1` と `HTTPS_PROXY` を設定します（未検証）
 - Bedrock の実機確認（2026-12-05、東京リージョン）：`AI_PROVIDER=bedrock AWS_REGION=ap-northeast-1 AI_MODEL=jp.anthropic.claude-sonnet-4-6` で提案・プレビュー・適用まで動きました。同じアカウントでも Claude 5 系（`sonnet-5-5` など）は「not available for this account」で使えないことがあり、Mantle の呼び出し口が使えないこともあります。その場合は使えるモデルの推論プロファイル ID を `AI_MODEL` に指定してください。確認には `aws bedrock list-inference-profiles` が使えます
 - Docker イメージには Bedrock 用の AWS SDK（任意の依存）も入ります。不要なら Dockerfile の `npm ci` に `--omit=optional` を付けると小さくなります
-- draw.io を更新したら `npm run build-shapes` で図形カタログを作り直します（Chrome が必要）
+- draw.io を更新したら図形カタログも作り直します（`npm run upgrade-drawio` が自動で行います。単独では `npm run build-shapes`、Chrome が必要）。版がずれているとサーバーの起動時に警告が出て、単体テストが落ちます
 - 設計と、next-ai-draw-io との比較は [docs/AI-DESIGN.md](docs/AI-DESIGN.md) にあります
 
 ### 主な環境変数
@@ -136,6 +136,8 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | `server/ai/tools.mjs` / `prompt.mjs` / `shapes.mjs` / `shapes.json` | ツール定義と引数の検査（スタイル・ラベル・ID・件数）、システムプロンプト、図形カタログと検索 |
 | `public/collab-ai.js` | draw.io 内：AI に渡す図の簡約表記（短い ID）、提案のプレビュー、全員の画面での枠表示、承認後の適用（同時編集との突き合わせ） |
 | `scripts/build-shapes.mjs` | draw.io のサイドバーから図形カタログを作る |
+| `DRAWIO_VERSION` | 使う draw.io の版（ここ 1 か所だけ。取得スクリプト・Dockerfile・テストが読む） |
+| `scripts/fetch-drawio.mjs` / `upgrade-drawio.mjs` / `check-updates.mjs` / `drawio-version.mjs` | draw.io の取得／版の移行（取得→カタログ→テスト→残すか戻す）／更新と脆弱性の確認／版の読み取りと比較。手順は [docs/UPGRADE.md](docs/UPGRADE.md) |
 | `tests/e2e/*.spec.mjs` | 複数人 E2E テスト |
 | `server/ai/attachments.mjs` | 添付した資料を AI に渡す形にする（画像・PDF はそのまま、Word / PowerPoint / Excel は文字と図形の位置に、テキストはそのまま。種類はファイルの中身で判定） |
 | `server/ai/ai.test.mjs` | AI 部分の単体テスト（`npm run test:unit`。モデルの接続部分は偽のサーバーで検査） |
@@ -148,7 +150,7 @@ npx playwright install chromium   # 初回のみ（Google Chrome が入ってい
 npm test                           # 既定はインストール済み Chrome。PW_CHANNEL= で Chromium
 STRESS_MS=30000 npm test -- 05-stress   # ランダム編集の時間を延ばす
 npm run test:scale                 # 大人数テスト（11-scale）だけを単独で流す
-npm run test:unit                  # AI 部分の単体テスト（モデルは呼ばない）
+npm run test:unit                  # AI 部分と版の一致の単体テスト（モデルは呼ばない）
 ```
 
 `npm test` は 11-scale を含みません。8 ブラウザを同時に開くため、メモリ 8GB の機械では他のテストに続けて流すとメモリが足りなくなるからです。`E2E_SCALE=1 npm test` で全部まとめて流すこともできます（メモリに余裕がある機械向け）。
@@ -157,6 +159,7 @@ npm run test:unit                  # AI 部分の単体テスト（モデルは�
 
 | ファイル | 検証内容 |
 |---|---|
+| 00-drawio-api | 使っている draw.io 内部の関数・定数（約 50 個）が今の draw.io にあるか。版を上げたときに、なくなったものを名前で示す |
 | 01-basic-sync | サイドバーのクリックで追加、キーボードでラベル入力、マウスでドラッグ、Delete で削除が他の人に反映される／ページの追加・名前変更／AWS・Azure ライブラリの表示と、AWS EC2・Azure VM アイコンの同期と描画／反映遅延の計測 |
 | 02-presence | 参加者一覧（入退室）、名前付きカーソルの追従と非表示、選択枠の表示 |
 | 03-concurrency | 3 人が同時に 10 個ずつ追加しても欠けない／同じラベルを 2 人が交互に 10 回同時変更して 1 つの値に収束／移動・削除・スタイル変更・接続を同じ図形に同時実行して収束 |
@@ -246,13 +249,15 @@ CryptPad の方式：draw.io の `autosave` イベントで図全体の XML を�
 
 ## draw.io のバージョンアップ手順
 
-draw.io の内部 API はリリースごとに変わることがあり、公式は最新版しかサポートしません。そこで次の運用を前提にしています。
+draw.io の内部 API はリリースごとに変わることがあり、公式は最新版しかサポートしません。そこで「確認する → 試す → テストが通ったら上げる」を繰り返します。詳しくは [docs/UPGRADE.md](docs/UPGRADE.md)。
 
-1. `DRAWIO_VERSION=v32.x.y npm run fetch-drawio`
-2. `npm test`
-3. 全部合格したら配備。落ちたら `collab-client.js` を直すか、そのバージョンは見送る
+```
+npm run check-updates                       # draw.io の新しい版・今の版に該当するセキュリティ勧告・npm の更新と脆弱性・Node.js
+npm run upgrade-drawio -- v32.x.y --try     # 試すだけ（取得→図形カタログ作り直し→全テスト→必ず元へ戻す）
+npm run upgrade-drawio -- v32.x.y           # 上げる（全部合格なら残す。失敗なら自動で元へ戻す）
+```
 
-使っている draw.io 内部 API：`Draw.loadPlugin`、`EditorUi.diffPages` / `patchPages` / `clonePages` / `getPagesForXml` / `getXmlForPages` / `getXmlFileData` / `updatePageRoot`、`DrawioFile.patch` / `repairUnrenderableEdges`、`RenamePage`、`EditorUi.VERSION`。
+版は `DRAWIO_VERSION` の 1 か所で決めます（Dockerfile と docker compose もこれを読む）。使っている draw.io 内部の関数・定数の一覧は `tests/e2e/00-drawio-api.spec.mjs` が正で、版を上げたときになくなったものを名前で示します（主なもの：`Draw.loadPlugin`、`EditorUi` の `diffPages` / `patchPages` / `clonePages` / `getPagesForXml` / `getXmlForPages` / `getXmlFileData` / `updatePageRoot`、`DrawioFile` の `patch` / `repairUnrenderableEdges`、AI のプレビューと枠の `Graph` / `mxCellHighlight`、図形カタログの `Sidebar.createItem` と `taglist`。テストでは `RenamePage` も使います）。
 
 配備中の draw.io と違う版を読み込んだままのタブは、サーバーが接続を断り「再読み込みしてください」と表示します（版の混在は共有状態を壊すため）。配信ファイルは `no-cache`＋ETag なので、再読み込みすれば新しい版になります。
 
@@ -266,7 +271,7 @@ draw.io の内部 API はリリースごとに変わることがあり、公式�
 | SharePoint 保存 | 未検証 | `STORAGE=graph` と `GRAPH_TENANT_ID` / `GRAPH_CLIENT_ID` / `GRAPH_CLIENT_SECRET` / `GRAPH_DRIVE_ID` / `GRAPH_FOLDER`。保存は最短 60 秒間隔（保存ごとに SharePoint の版が増えるため）、429 は Retry-After で再試行。権限は文書上 Files.ReadWrite.All が最小（Sites.Selected は明示付与が必要で要検証）。秘密度ラベル付きファイルはアプリのみ認証では更新不可 |
 | 冗長化 | 未 | ルームの状態はプロセスのメモリ上にあります（op ログで再起動からは復旧）。複数台にするなら、ルーム単位のスティッキー振り分けか Redis 等が必要です |
 | 消失範囲 | 対応 | 連番を振った op は中継と同時に `DATA_DIR/oplog/` に追記し、再起動時に復元します（09 でテスト）。追記は中継を待たないため、落ちる直前の数ミリ秒分は失われ得ます。op ログと版の履歴は `STORAGE=graph` でも `DATA_DIR` に置くので、コンテナでは永続ボリュームが必要です |
-| draw.io の更新 | 運用 | draw.io は 2026 年にも格納型 XSS の CVE が出ています。リアルタイム同期では細工した図形が全員に即座に届くので、最新版への追従が前提です（上の手順とテストで更新を安全にしています） |
+| draw.io の更新 | 運用 | draw.io は 2026 年にも格納型 XSS の CVE が出ています。リアルタイム同期では細工した図形が全員に即座に届くので、最新版への追従が前提です。`npm run check-updates` が今の版に該当するセキュリティ勧告を判定し、`npm run upgrade-drawio` で取得からテストまでを通しで行います（docs/UPGRADE.md）。新しい版の通知は、定期実行に登録しない限り自動では来ません（GitHub に push していないため Dependabot も未使用） |
 | 監査ログ | 一部 | AI の利用（誰が・何を頼み・適用したか）は `DATA_DIR/audit/` に記録します。図の編集そのものは、op ログがスナップショット保存のたびに切り詰められるので監査には使えません。誰がいつ編集したかを残すなら別途記録が必要です |
 | AI | 一部 | Bedrock の Claude Sonnet 4.6 では実機で動作を確認しました（AWS 構成図の新規作成と追記、各 10〜90 秒。pptx・PDF・画像からの描き起こし、各 20〜60 秒）。Office ファイルの読み取りは python-pptx と LibreOffice が書いたファイルで確認しました。PowerPoint や Excel 本体で作った複雑なファイル（SmartArt・図形の回転・結合セル・数式の結果）は未確認です。Claude API 直・Claude 5 系・Azure OpenAI・Ollama は未確認です（テストは台本で動くモデルと偽のサーバーで実施）。提案の品質の体系的な評価と、ALB 越しの SSE（ストリーミング）の実測もまだです |
 | 容量 | 未計測 | 1 プロセスで何人・何図形まで耐えるかは未計測です |

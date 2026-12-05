@@ -6,3 +6,9 @@ test-data/
 test-data-link/
 test-results/
 test-report/
+
+# npm run upgrade-drawio
+upgrade-logs/
+.drawio-prev/
+.shapes-prev.json
+.drawio-version-prev

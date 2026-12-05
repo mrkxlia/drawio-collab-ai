@@ -25,6 +25,11 @@ export function getShape(name) {
   return load().byName.get(String(name)) || null;
 }
 
+// the draw.io version the catalog was built from
+export function catalogVersion() {
+  return load().drawio;
+}
+
 export function shapeCount() {
   return load().list.length;
 }

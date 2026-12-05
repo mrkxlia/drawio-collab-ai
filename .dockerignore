@@ -8,3 +8,7 @@ test-data-link
 test-results
 test-report
 tests
+upgrade-logs
+.drawio-prev
+.shapes-prev.json
+.drawio-version-prev

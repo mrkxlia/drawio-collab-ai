@@ -7,8 +7,7 @@ services:
   open:
     build:
       context: .
-      args:
-        DRAWIO_VERSION: v32.7.7
+      # draw.io version: the file DRAWIO_VERSION
     image: drawio-collab:test
     ports:
       - "8090:8090"

@@ -2,8 +2,7 @@ services:
   drawio-collab:
     build:
       context: .
-      args:
-        DRAWIO_VERSION: v32.7.7
+      # draw.io version: the file DRAWIO_VERSION
     ports:
       - "8080:8080"
     volumes:

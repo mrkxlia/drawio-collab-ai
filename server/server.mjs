@@ -13,6 +13,7 @@ import { OpLog, History } from './persist.mjs';
 import { createAccess } from './access.mjs';
 import { validateMessage, RateLimiter } from './validate.mjs';
 import { createAi } from './ai/index.mjs';
+import { catalogVersion } from './ai/shapes.mjs';
 import { setMockScript, mockLog } from './ai/mock.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -52,6 +53,11 @@ const rooms = new Map();
 // AI chat (off unless AI_PROVIDER or ANTHROPIC_API_KEY is set, see README)
 const ai = await createAi(process.env, { dataDir: DATA_DIR, log, testHooks: TEST_HOOKS,
   broadcast: (roomId, msg) => { const r = rooms.get(roomId); if (r) r.broadcast(msg); } });
+// the AI's shape catalog is built from draw.io's sidebar: after a draw.io
+// update it must be rebuilt (npm run build-shapes), or the AI uses old styles
+if (ai.enabled && DRAWIO_VERSION && catalogVersion() && catalogVersion().replace(/^v/, '') !== DRAWIO_VERSION) {
+  log(`WARNING: the AI shape catalog is from draw.io ${catalogVersion()}, draw.io is ${DRAWIO_VERSION}: run npm run build-shapes`);
+}
 let refuseUntil = 0; // test hook: simulate an outage
 let denyUntil = 0;   // test hook: simulate an expired login session
 

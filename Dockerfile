@@ -4,8 +4,12 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY scripts ./scripts
-ARG DRAWIO_VERSION=v32.7.7
-RUN DRAWIO_VERSION=${DRAWIO_VERSION} node scripts/fetch-drawio.mjs && apk del git
+# the draw.io version comes from the file DRAWIO_VERSION; the build args
+# DRAWIO_VERSION / DRAWIO_COMMIT override it (to try another version) or pin the commit
+COPY DRAWIO_VERSION ./
+ARG DRAWIO_VERSION=
+ARG DRAWIO_COMMIT=
+RUN DRAWIO_VERSION=${DRAWIO_VERSION} DRAWIO_COMMIT=${DRAWIO_COMMIT} node scripts/fetch-drawio.mjs && apk del git
 COPY server ./server
 COPY public ./public
 RUN mkdir -p /data && chown node:node /data
