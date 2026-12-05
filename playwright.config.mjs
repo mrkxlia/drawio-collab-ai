@@ -4,6 +4,9 @@ const PORT = Number(process.env.TEST_PORT || 8090);
 
 export default defineConfig({
   testDir: 'tests/e2e',
+  // 11-scale opens 8 browsers; on a small machine it runs out of memory after
+  // the other tests, so it only runs on its own: npm run test:scale
+  testIgnore: process.env.E2E_SCALE === '1' ? [] : ['**/11-scale.spec.mjs'],
   timeout: 120_000,
   expect: { timeout: 15_000 },
   fullyParallel: false,
