@@ -83,6 +83,7 @@ npm start                     # http://localhost:8080
 - Docker イメージには Bedrock 用の AWS SDK（任意の依存）も入ります。不要なら Dockerfile の `npm ci` に `--omit=optional` を付けると小さくなります
 - draw.io を更新したら図形カタログも作り直します（`npm run upgrade-drawio` が自動で行います。単独では `npm run build-shapes`、Chrome が必要）。版がずれているとサーバーの起動時に警告が出て、単体テストが落ちます
 - 設計と、next-ai-draw-io との比較は [docs/AI-DESIGN.md](docs/AI-DESIGN.md) にあります
+- 社内で API キー・Bedrock の利用を申請するときの材料（他の OSS との比較、選定理由、実測の料金と月額の見積もり、効果の計算式、統制）は [docs/AI-PROPOSAL.md](docs/AI-PROPOSAL.md) にあります
 
 ### 主な環境変数
 
