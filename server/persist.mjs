@@ -3,7 +3,7 @@
 // DATA_DIR, so a container needs a persistent volume there.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { assertRoomId } from './storage.mjs';
+import { assertRoomId, LocalBlobs } from './storage.mjs';
 
 // ---------- op log ----------
 // Every sequenced op is appended to data/oplog/<room>.jsonl before it is
@@ -81,8 +81,10 @@ export class OpLog {
 const LABEL_RE = /[^\p{L}\p{N} _.-]/gu;
 
 export class History {
-  constructor(dir, env = process.env) {
+  // blobs: where the versions are (LocalBlobs under DATA_DIR/history by default, or S3)
+  constructor(dir, env = process.env, blobs = null) {
     this.dir = path.join(dir, 'history');
+    this.blobs = blobs || new LocalBlobs(this.dir);
     this.intervalMs = Number(env.HISTORY_INTERVAL_SEC ?? 300) * 1000;
     this.maxAuto = Number(env.HISTORY_MAX_AUTO || 200);
     this.last = new Map(); // room -> { time, seq } of the last automatic version
@@ -106,24 +108,20 @@ export class History {
   }
 
   async list(id) {
-    let names;
-    try { names = await fs.readdir(this.roomDir(id)); } catch { return []; }
+    const names = await this.blobs.list(id);
     return names.map(History.parse).filter(Boolean).sort((a, b) => b.time - a.time || b.seq - a.seq);
   }
 
   async get(id, versionId) {
     if (!/^\d+-\d+(?:-[A-Za-z0-9_-]+)?$/.test(versionId)) return null;
-    try {
-      return await fs.readFile(path.join(this.roomDir(id), versionId + '.drawio'), 'utf8');
-    } catch { return null; }
+    return this.blobs.get(id, versionId + '.drawio');
   }
 
   async save(id, seq, xml, label = null, now = Date.now()) {
     label = label ? History.cleanLabel(label) || 'version' : null;
-    const dir = this.roomDir(id);
-    await fs.mkdir(dir, { recursive: true });
+    assertRoomId(id);
     const name = History.fileName(now, seq, label);
-    await fs.writeFile(path.join(dir, name), xml, 'utf8');
+    await this.blobs.put(id, name, xml);
     if (!label) {
       this.last.set(id, { time: now, seq });
       await this.thin(id, now);
@@ -161,7 +159,7 @@ export class History {
     let kept = 0;
     for (const v of auto) {
       if (keep.has(v.id) && kept < this.maxAuto) { kept++; continue; }
-      await fs.rm(path.join(this.roomDir(id), v.id + '.drawio'), { force: true });
+      await this.blobs.del(id, v.id + '.drawio');
     }
   }
 }

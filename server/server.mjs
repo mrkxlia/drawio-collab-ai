@@ -45,9 +45,10 @@ const DRAWIO_VERSION = (() => {
 })();
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
-const storage = createStorage(process.env, DATA_DIR);
+const storage = await createStorage(process.env, DATA_DIR);
 const oplog = new OpLog(DATA_DIR);
-const history = new History(DATA_DIR);
+// versions next to the diagrams (S3 when STORAGE=s3, else DATA_DIR/history)
+const history = new History(DATA_DIR, process.env, storage.history || null);
 const access = await createAccess(process.env, DATA_DIR);
 const rooms = new Map();
 // AI chat (off unless AI_PROVIDER or ANTHROPIC_API_KEY is set, see README)
@@ -492,4 +493,4 @@ async function shutdown() {
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
-server.listen(PORT, HOST, () => log(`listening on http://${HOST}:${PORT}  drawio=${DRAWIO_VERSION} (${DRAWIO_DIR})`));
+server.listen(PORT, HOST, () => log(`listening on http://${HOST}:${PORT}  drawio=${DRAWIO_VERSION} (${DRAWIO_DIR}) storage=${process.env.STORAGE || "file"}`));

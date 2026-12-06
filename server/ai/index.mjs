@@ -90,7 +90,11 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     } catch (err) { log('chat save failed', room, err.message); }
   }
 
+  // AI_AUDIT_STDOUT=1: each record also as one line on stdout ("AUDIT {json}"),
+  // for CloudWatch Logs when DATA_DIR does not survive (ECS Fargate without EFS)
+  const auditStdout = env.AI_AUDIT_STDOUT === '1';
   async function audit(rec) {
+    if (auditStdout) process.stdout.write('AUDIT ' + JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n');
     try {
       await fs.mkdir(auditDir, { recursive: true });
       const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');

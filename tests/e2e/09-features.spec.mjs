@@ -290,3 +290,30 @@ test('automatic versions are not repeated when nothing changed (room empties, se
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('a .drawio file from this computer replaces the diagram for everybody; the state before is kept as a version', async ({ browser, request }) => {
+  const room = uniqueRoom('open-file');
+  const A = await openUser(browser, room, 'alice');
+  const B = await openUser(browser, room, 'bob');
+  await insertVertex(A, 'old', 40, 40);
+  await expect.poll(() => cellCount(B)).toBe(1);
+  const xml = '<mxfile><diagram id="p1" name="Network"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>' +
+    '<mxCell id="f1" value="from-file" style="rounded=1;" vertex="1" parent="1"><mxGeometry x="10" y="10" width="80" height="40" as="geometry"/></mxCell>' +
+    '<mxCell id="f2" value="second" vertex="1" parent="1"><mxGeometry x="200" y="10" width="80" height="40" as="geometry"/></mxCell>' +
+    '</root></mxGraphModel></diagram></mxfile>';
+  A.page.once('dialog', d => d.accept());
+  await A.page.setInputFiles('#openFileInput', { name: 'network.drawio', mimeType: 'application/xml', buffer: Buffer.from(xml) });
+  await expect(A.page.locator('#toasts')).toContainText('「network.drawio」を開きました');
+  const labels = u => inGraph(u, (ui, graph) => Object.values(graph.model.cells).filter(c => c.vertex).map(c => c.value).sort());
+  await expect.poll(() => labels(B)).toEqual(['from-file', 'second']);
+  await expectConverged([A, B]);
+  await expect.poll(async () => (await (await request.get(`/api/rooms/${room}/history`)).json()).versions
+    .some(v => v.label && v.label.includes('ファイルを開く前'))).toBe(true);
+  // not a draw.io file: refused
+  await A.page.setInputFiles('#openFileInput', { name: 'notes.xml', mimeType: 'application/xml', buffer: Buffer.from('<notes/>') });
+  await expect(A.page.locator('#toasts')).toContainText('draw.io のファイルではありません（notes.xml）');
+  // viewers do not get the button
+  const V = await openUser(browser, room, 'viewer', { view: true });
+  await expect(V.page.locator('#openFile')).toBeHidden();
+  await closeAll([A, B, V]);
+});

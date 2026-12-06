@@ -736,6 +736,26 @@
   });
   $('aiStop').onclick = () => aiCtrl && aiCtrl.abort();
 
+  // ---------- open a .drawio file from this computer ----------
+  // Replaces the room's diagram with the file's, as one edit everybody gets
+  // (Ctrl+Z undoes it); the state before is kept as a named version.
+  if (!view) $('openFile').hidden = false;
+  $('openFile').onclick = () => $('openFileInput').click();
+  $('openFileInput').onchange = async () => {
+    const f = $('openFileInput').files[0];
+    $('openFileInput').value = '';
+    if (!f) return;
+    if (f.size > 8 * 1024 * 1024) { toast('ファイルが大きすぎます（8MB まで）', [], 'warn'); return; }
+    const xml = await f.text();
+    if (!/<\s*(mxfile|mxGraphModel)\b/.test(xml)) { toast('draw.io のファイルではありません（' + f.name + '）', [], 'warn'); return; }
+    if (!confirm(`この部屋の図を「${f.name}」の内容に置き換えます。部屋の全員に反映されます（今の図は版の履歴に残り、Ctrl+Z でも戻せます）。`)) return;
+    const c = collab();
+    if (!c) { toast('図の準備ができていません', [], 'warn'); return; }
+    await c.saveVersion(('ファイルを開く前: ' + f.name).slice(0, 60));
+    const ok = c.restoreVersion(xml);
+    toast(ok ? `「${f.name}」を開きました（Ctrl+Z で取り消し）` : 'ファイルを開けませんでした', [], ok ? '' : 'warn');
+  };
+
   // ---------- download ----------
   $('export').onclick = () => {
     const xml = collab() && collab().exportXml();

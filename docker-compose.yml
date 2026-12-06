@@ -13,5 +13,10 @@ services:
     # ACCESS_MODE=link で共有リンク（編集用／閲覧用）を持つ人だけが開ける。ROOM_SECRET は未設定なら /data/.room-secret に生成
     # /data には図・op ログ・版の履歴・AI チャット・監査ログが入るので永続ボリュームにすること
     # AI: ANTHROPIC_API_KEY を設定すると有効（既定 claude-sonnet-5-5）。AI_PROVIDER=bedrock（AWS_REGION、推論プロファイル ID なら AI_MODEL=jp.anthropic.claude-sonnet-4-6 など）/ openai（AI_BASE_URL, AI_MODEL）にも切替可
+    # 図と版の履歴を S3 に置くなら STORAGE: s3 と S3_BUCKET / S3_PREFIX / AWS_REGION（ホストの IAM ロールに S3 の権限）。docs/DEPLOY.md
     # environment:
     #   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+    #   STORAGE: s3
+    #   S3_BUCKET: my-bucket
+    #   S3_PREFIX: drawio/
+    #   AWS_REGION: ap-northeast-1

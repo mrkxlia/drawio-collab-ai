@@ -9,7 +9,7 @@
     "start": "node server/server.mjs",
     "test": "playwright test",
     "test:scale": "E2E_SCALE=1 playwright test 11-scale",
-    "test:unit": "node --test 'server/**/*.test.mjs' 'scripts/**/*.test.mjs'",
+    "test:unit": "node --test 'server/*.test.mjs' 'server/**/*.test.mjs' 'scripts/*.test.mjs'",
     "build-shapes": "node scripts/build-shapes.mjs",
     "check-updates": "node scripts/check-updates.mjs",
     "upgrade-drawio": "node scripts/upgrade-drawio.mjs",
@@ -26,6 +26,7 @@
   "optionalDependencies": {
     "@anthropic-ai/bedrock-sdk": "^1.2.1",
     "@anthropic-ai/foundry-sdk": "^1.1.1",
-    "@aws-sdk/client-bedrock-runtime": "^3.1185.0"
+    "@aws-sdk/client-bedrock-runtime": "3.1175.0",
+    "@aws-sdk/client-s3": "3.1175.0"
   }
 }
