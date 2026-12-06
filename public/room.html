@@ -15,6 +15,7 @@
   <button id="share" type="button" hidden>共有</button>
   <button id="aiBtn" type="button" aria-expanded="false" hidden>AI</button>
   <button id="historyBtn" type="button" aria-expanded="false">履歴</button>
+  <button id="tidy" type="button" hidden title="線が図形や他の線と重ならないように引き直します。選択した線だけ、選択がなければページの線すべて（Ctrl+Z で戻せます）">線を整える</button>
   <button id="openFile" type="button" hidden title="端末の .drawio ファイルの内容で、この部屋の図を置き換えます（Ctrl+Z で戻せます）">.drawio を開く</button>
   <input id="openFileInput" type="file" accept=".drawio,.xml,application/xml" hidden>
   <button id="export" type="button">.drawio をダウンロード</button>
@@ -40,16 +41,50 @@
     </div>
     <p class="hint" id="aiHint">図の作成や変更を頼めます。AI の変更は、依頼した人が確認してから図に反映されます。このチャットは部屋の全員に見えます。</p>
     <p class="hint" id="aiUsage" hidden></p>
+    <section id="aiSession" class="ai-session" hidden aria-label="進行">
+      <div class="ai-session-head"><strong id="aiSessionState">進行中</strong><span id="aiSessionGoal"></span></div>
+      <ol id="aiAgenda"></ol>
+      <div id="aiOutcome"></div>
+      <div class="ai-session-actions">
+        <button type="button" data-ask="次のステップに進めて">次へ進める</button>
+        <button type="button" data-ask="ボードの付箋を意味でグループ化して、重複をまとめて">付箋を整理</button>
+        <button type="button" data-ask="ここまでの話をまとめて">ここまでをまとめる</button>
+        <button type="button" data-ask="まとめて終えて">まとめて終える</button>
+        <button type="button" id="aiSessionEnd" title="AI を使わずに進行を終える">進行をやめる</button>
+      </div>
+    </section>
+    <details id="aiFacilitate" hidden>
+      <summary>AI に進行役をお願いする（目的と資料を渡す）</summary>
+      <textarea id="aiGoal" rows="2" maxlength="1000" placeholder="目的の例: Web システムの可用性を上げる案を決めて、担当を割り振る"></textarea>
+      <p class="hint">資料があれば、下の「📎 資料」で先に添付してください。AI が進め方を作り、ボードを用意して、ステップごとに問いかけます。</p>
+      <button type="button" id="aiGoalStart" class="primary">進行を始める</button>
+    </details>
+    <details id="aiInstr" hidden>
+      <summary>AI への指示（この部屋）<span id="aiInstrState"></span></summary>
+      <p class="hint" id="aiInstrAdmin" hidden></p>
+      <textarea id="aiInstrText" rows="4" maxlength="2000"
+        placeholder="この部屋の依頼すべてに付く指示。例: ラベルは日本語で短く。AWS の公式アイコンを使う。本番系は赤、検証系は青の枠で囲む"></textarea>
+      <div class="row">
+        <span class="hint" id="aiInstrMeta">部屋の全員の依頼に使われます</span>
+        <button type="button" id="aiInstrSave" class="primary">保存</button>
+      </div>
+    </details>
     <ol id="aiLog" aria-live="polite"></ol>
     <form id="aiForm" hidden>
       <p class="hint" id="aiTarget"></p>
       <ul id="aiFiles" class="ai-files" aria-label="添付した資料"></ul>
+      <p id="aiOfficeHint" class="hint" hidden>Office のスライドやページを、見た目どおりの画像としても読ませたいときは、PowerPoint などで PDF に保存して添付してください（文字や図形の位置は、このままでも読めます）</p>
       <label id="aiReadingRow" class="ai-reading" hidden>資料の読み方
         <select id="aiReading">
           <option value="auto">文字＋必要なページだけ画像（安い）</option>
           <option value="images">画像でも読む（図・配置が大事な資料。高い）</option>
         </select>
       </label>
+      <div class="row ai-presets">
+        <select id="aiPreset" aria-label="定型の依頼"><option value="">定型の依頼…</option></select>
+        <button type="button" id="aiPresetSave" title="入力欄の依頼を、自分用の定型としてこのブラウザに保存します">定型に保存</button>
+        <button type="button" id="aiPresetDelete" hidden>削除</button>
+      </div>
       <textarea id="aiInput" rows="3" maxlength="4000"
         placeholder="例: ALB の後ろに EC2 を 2 台、その先に RDS を追加して（資料はドラッグ＆ドロップ・貼り付けでも添付できます）"></textarea>
       <div class="row">

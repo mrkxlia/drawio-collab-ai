@@ -71,6 +71,17 @@ export async function createClaudeProvider(env, { bedrock = false, foundry = fal
       return typeof r.input_tokens === 'number' ? r.input_tokens : null;
     } }),
     async turn({ system, tools, messages, signal, onText }) {
+      // A broken tool input (invalid JSON from the model) makes the SDK throw
+      // while it streams with eager_input_streaming; that call is made once
+      // more without it (then the API checks the JSON before sending it).
+      try {
+        return await this.turnOnce({ system, tools, messages, signal, onText }, eager);
+      } catch (e) {
+        if (!eager || !tools.length || e instanceof Anthropic.APIError || (signal && signal.aborted) || !/JSON/i.test(String(e && e.message))) throw e;
+        return this.turnOnce({ system, tools, messages, signal, onText }, false);
+      }
+    },
+    async turnOnce({ system, tools, messages, signal, onText }, eagerTools) {
       const params = {
         model,
         max_tokens: maxTokens,
@@ -78,7 +89,7 @@ export async function createClaudeProvider(env, { bedrock = false, foundry = fal
         system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
         // tool inputs stream as they are generated; they are checked after the
         // turn (tools.mjs), and a turn cut off by max_tokens runs no tool
-        ...(tools.length ? { tools: eager ? tools.map(t => ({ ...t, eager_input_streaming: true })) : tools } : {}),
+        ...(tools.length ? { tools: eagerTools ? tools.map(t => ({ ...t, eager_input_streaming: true })) : tools } : {}),
         // cache breakpoints (4 at most): the system prompt, the first message
         // (attached files, the diagram), and the newest message, so that each
         // step of the tool loop reads the earlier steps (page images, tool

@@ -39,15 +39,22 @@ export class Room {
     this.saveTimer = null;
     this.noSnapshots = false;   // test hook
     this.ready = this.load();
+    this.ready.catch(() => {}); // handled by whoever awaits it
   }
 
+  // A storage error rejects (the room is not opened): starting from an empty
+  // diagram would overwrite the real one with the first save. "No diagram yet"
+  // is null, not an error.
   async load() {
+    let xml;
     try {
-      const xml = await this.storage.load(this.id);
-      if (xml) this.snapshot = { xml, seq: 0 };
+      xml = await this.storage.load(this.id);
     } catch (e) {
       this.log('load failed', this.id, e.message);
+      this.failed = true;
+      throw e;
     }
+    if (xml) this.snapshot = { xml, seq: 0 };
     // Ops that were confirmed after the last saved snapshot (crash recovery).
     try {
       const saved = this.oplog && await this.oplog.load(this.id);
@@ -202,10 +209,19 @@ export class Room {
     this.saveTimer = setTimeout(() => this.flush(), this.storage.saveDelayMs ?? 1000);
   }
 
-  async flush({ final = false } = {}) {
+  // Saves run one at a time per room: the save timer, the last person leaving
+  // and shutdown can all ask at once, and an older snapshot must never be
+  // written after a newer one.
+  flush(opts) {
     clearTimeout(this.saveTimer);
     this.saveTimer = null;
-    if (this.dead) return; // test hook: crashed
+    const run = (this.flushing || Promise.resolve()).then(() => this.flushNow(opts));
+    this.flushing = run.catch(() => {});
+    return run;
+  }
+
+  async flushNow({ final = false } = {}) {
+    if (this.dead || this.failed) return; // test hook: crashed / never loaded
     const snap = this.snapshot;
     if (snap !== this.savedSnapshot && snap.seq !== 0) {
       try {

@@ -4,6 +4,7 @@
 // bucket); the op log, the AI chat and the audit log stay in DATA_DIR.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -30,7 +31,7 @@ export class FileStorage {
   }
   async save(id, xml) {
     await fs.mkdir(this.dir, { recursive: true });
-    const tmp = this.file(id) + '.tmp';
+    const tmp = `${this.file(id)}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     await fs.writeFile(tmp, xml, 'utf8');
     await fs.rename(tmp, this.file(id));
   }

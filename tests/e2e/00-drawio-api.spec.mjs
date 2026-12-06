@@ -1,5 +1,5 @@
 // The draw.io internals this project uses (public/collab-client.js,
-// public/collab-ai.js, scripts/build-shapes.mjs). draw.io does not promise
+// public/collab-ai.js, public/collab-route.js, scripts/build-shapes.mjs). draw.io does not promise
 // them to stay: after an upgrade this test names what is gone, before the
 // behaviour tests fail in less obvious ways. Keep the list in step with the
 // code (README "draw.io のバージョンアップ").
@@ -25,6 +25,9 @@ const API = {
   'mxUtils.setStyle': 'function', 'mxUtils.getXml': 'function', 'mxUtils.parseXml': 'function', 'mxUtils.isEmptyObject': 'function',
   'mxEvent.CHANGE': 'string', 'mxEvent.SCALE': 'string', 'mxEvent.TRANSLATE': 'string', 'mxEvent.SCALE_AND_TRANSLATE': 'string',
   'mxGraphView.prototype.scaleAndTranslate': 'function', 'mxGraphView.prototype.setTranslate': 'function',
+  // edge routing (collab-route.js): drawn paths, and waypoints drawn as segments
+  'mxGraphView.prototype.getState': 'function', 'mxEdgeStyle.SegmentConnector': 'function', 'mxEdgeStyle.OrthConnector': 'function',
+  'mxUtils.getSizeForString': 'function',
   // the sidebar (scripts/build-shapes.mjs)
   'Sidebar.prototype.createItem': 'function',
 };

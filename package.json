@@ -2,6 +2,7 @@
   "name": "drawio-collab-poc",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Self-hosted draw.io with a small realtime sync server (PoC)",
   "scripts": {

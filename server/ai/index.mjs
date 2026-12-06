@@ -12,13 +12,16 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { TOOLS, checkEditCells } from './tools.mjs';
 import { searchShapes, shapeCount } from './shapes.mjs';
-import { SYSTEM_PROMPT } from './prompt.mjs';
+import { SYSTEM_PROMPT, FACILITATION_PROMPT } from './prompt.mjs';
+import { Sessions, SESSION_TOOL, newSession, applySessionUpdate, sessionBlock } from './facilitation.mjs';
 import { checkAttachmentList, readAttachments, AttachmentError, LIMITS } from './attachments.mjs';
 import { priceFor, costOf } from './pricing.mjs';
 import { preparePdfs, viewPages, VIEW_PAGES_TOOL, convertOffice } from './documents.mjs';
 import { officeConverter } from './office.mjs';
 import { pdfSupport } from './pdf.mjs';
 import { officialConfigScript, readOfficialRequest, checkOfficialAnswer } from './official.mjs';
+import { layoutIssues, layoutMessage, parentCycle } from './layout.mjs';
+import { loadAdminSettings, instructionsBlock, RoomInstructions, MAX_ROOM } from './custom.mjs';
 
 const MAX_STEPS_DEFAULT = 8;
 const CHAT_KEEP = 200;
@@ -72,6 +75,17 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   const runs = new Map();  // run id -> { room, token, name, sid, prompt, state, time }
   const chats = new Map(); // room -> recent chat entries
   const chatDir = path.join(dataDir, 'ai', 'chat');
+  const sessions = new Sessions(dataDir); // facilitation mode (one per room)
+  // instructions after the system prompt (admin and room) and the preset requests (ADR 0024)
+  const admin = loadAdminSettings(env, log);
+  const roomInstr = new RoomInstructions(dataDir);
+  if (provider && admin.instructions) log(`AI admin instructions: ${admin.instructions.length} characters`);
+  async function systemFor(room, facilitating) {
+    const r = await roomInstr.get(room);
+    return (facilitating ? SYSTEM_PROMPT + FACILITATION_PROMPT : SYSTEM_PROMPT) + instructionsBlock(admin.instructions, r && r.text);
+  }
+  // the layout check after the model's answer: how many times per request (0 = off)
+  const layoutChecks = Math.max(0, Math.min(3, Number(env.AI_LAYOUT_CHECKS ?? 1) || 0));
   const auditDir = path.join(dataDir, 'audit');
 
   // ---------- shared chat ----------
@@ -134,14 +148,17 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
         b.history.some(h => !h || typeof h.text !== 'string' || h.text.length > 4000 || typeof h.name !== 'string'))) return 'bad history';
     if (b.sid != null && (typeof b.sid !== 'string' || !ID.test(b.sid))) return 'bad sid';
     if (b.reading != null && b.reading !== 'auto' && b.reading !== 'images') return 'bad reading';
+    // starts a facilitation session: { goal }
+    if (b.facilitate != null && (typeof b.facilitate !== 'object' || typeof b.facilitate.goal !== 'string' ||
+        !b.facilitate.goal.trim() || b.facilitate.goal.length > 1000)) return 'bad facilitate';
     return checkAttachmentList(b.attachments);
   }
 
   const xmlText = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-  function firstMessage(b, name, attached) {
+  function firstMessage(b, name, attached, session = null) {
     const c = b.context;
-    let text = `<diagram page="${xmlText(c.pageName).replace(/"/g, '&quot;')}" cells="${Object.keys(c.ids).length}">\n` +
+    let text = (session ? sessionBlock(session) + '\n' : '') + `<diagram page="${xmlText(c.pageName).replace(/"/g, '&quot;')}" cells="${Object.keys(c.ids).length}">\n` +
       c.text + '\n</diagram>\n';
     if (c.selection && c.selection.length) text += `<selection>${c.selection.join(' ')}</selection>\n`;
     if (b.history && b.history.length) {
@@ -190,9 +207,16 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     if (bad) return sendJson(res, bad === 'too_large' || bad === 'too_many_files' ? 413 : 400, { error: bad });
     const attached = await readFiles(res, body);
     if (!attached) return;
+    // facilitation mode: a new session (facilitate: { goal }) or the open one of the room
+    let session = await sessions.get(room);
+    if (body.facilitate) session = newSession(body.facilitate.goal, String(user.name || 'guest'));
+    const facilitating = !!(session && !session.finished);
+    let sessionChanged = !!body.facilitate;
     // the view_pages tool only when a PDF can be looked at page by page
-    const tools = attached.docs.length ? [...TOOLS, VIEW_PAGES_TOOL] : TOOLS;
+    const tools = [...TOOLS, ...(attached.docs.length ? [VIEW_PAGES_TOOL] : []), ...(facilitating ? [SESSION_TOOL] : [])];
+    const system = await systemFor(room, facilitating);
     let viewed = 0;
+    let layoutLeft = layoutChecks, layoutFound = 0;
     const files = attached.meta.map(m => ({ name: m.name, kind: m.kind, bytes: m.bytes }));
     if (busy.has(room)) {
       const other = runs.get(busy.get(room));
@@ -219,17 +243,22 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
 
     const known = new Map(Object.entries(body.context.ids));
     const ops = [];
-    const messages = [firstMessage(body, name, attached.blocks)];
+    const messages = [firstMessage(body, name, attached.blocks, facilitating ? session : null)];
     const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     const toolCounts = {};
     let finalText = '', outcome = 'ok', error = null, steps = 0, stop = null;
 
     sse('start', { run: runId, token });
-    await publish(room, { ev: 'start', run: runId, name, text: body.prompt, ...(files.length ? { files } : {}) });
+    await publish(room, { ev: 'start', run: runId, name, text: body.prompt, ...(files.length ? { files } : {}), ...(body.facilitate ? { facilitate: true } : {}) });
+    if (body.facilitate) {
+      // everybody sees that a session started (its agenda follows from the model)
+      await sessions.save(room, session);
+      broadcast(room, { t: 'ai', ev: 'session', session });
+    }
     try {
       for (steps = 1; steps <= maxSteps; steps++) {
         const turn = await provider.turn({
-          system: SYSTEM_PROMPT, tools, messages, signal: ctrl.signal,
+          system, tools, messages, signal: ctrl.signal,
           onText: t => sse('text', { t }),
         });
         for (const k in usage) usage[k] += turn.usage[k] || 0;
@@ -241,7 +270,21 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
         if (text) { finalText = text; sse('text', { t: '\n' }); }
         if (stop === 'refusal') { outcome = 'refused'; break; }
         const calls = turn.content.filter(b => b.type === 'tool_use');
-        if (!calls.length) break;
+        if (!calls.length) {
+          // the model is done: check the layout of what it proposes, and let it fix the problems once
+          if (layoutLeft > 0 && ops.length && steps < maxSteps && stop !== 'max_tokens') {
+            layoutLeft--;
+            let issues = [];
+            try { issues = layoutIssues(body.context.text, ops); } catch (e) { log('layout check failed', runId, e.message); }
+            if (issues.length) {
+              layoutFound += issues.length;
+              sse('tool', { name: 'layout_check', issues: issues.length });
+              messages.push({ role: 'user', content: [{ type: 'text', text: layoutMessage(issues) }] });
+              continue;
+            }
+          }
+          break;
+        }
         const results = await Promise.all(calls.map(async call => {
           toolCounts[call.name] = (toolCounts[call.name] || 0) + 1;
           const result = (content, isError = false) => ({ type: 'tool_result', tool_use_id: call.id, content, ...(isError ? { is_error: true } : {}) });
@@ -255,7 +298,16 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
             return result(found.length ? JSON.stringify(found) : 'No shapes found. Try other or fewer English keywords.');
           }
           if (call.name === 'edit_cells') {
+            const knownBefore = new Map(known);
             const r = checkEditCells(input, known, ops.length);
+            if (!r.errors) {
+              const loop = parentCycle(body.context.text, [...ops, ...r.ops]);
+              if (loop) {
+                known.clear();
+                for (const [k, v] of knownBefore) known.set(k, v);
+                r.errors = [`"${loop}" would end up inside itself: a container cannot be put into its own content`];
+              }
+            }
             if (r.errors) {
               sse('tool', { name: call.name, rejected: r.errors.length });
               return result('Rejected, nothing of this call was kept:\n- ' + r.errors.join('\n- '), true);
@@ -263,6 +315,15 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
             ops.push(...r.ops);
             sse('tool', { name: call.name, ops: ops.length });
             return result(`Accepted ${r.ops.length} operations. The proposal now has ${ops.length} operations.`);
+          }
+          if (call.name === 'update_session' && facilitating) {
+            const r = applySessionUpdate(session, input);
+            if (r.error) return result(r.error, true);
+            session = r.session;
+            sessionChanged = true;
+            sse('tool', { name: call.name });
+            return result(`Saved. Step in progress: ${session.agenda[session.current] ? session.current + ' ' + session.agenda[session.current].title : 'none'}` +
+              `; ${session.decisions.length} decisions, ${session.actions.length} action items${session.finished ? '; the session is finished' : ''}.`);
           }
           if (call.name === 'view_pages' && attached.docs.length) {
             const r = await viewPages(attached.docs, input, viewed).catch(() => ({ error: 'The pages could not be drawn.' }));
@@ -281,12 +342,18 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       outcome = c.code === 'aborted' ? 'aborted' : 'error';
       error = c;
       log('AI run failed', room, runId, c.code, typeof e.status === 'number' ? 'status=' + e.status : '');
+      // an error of this server (not of the provider): its message and place, in the server log only
+      if (c.code === 'internal') log('AI run error', runId, String(e && e.stack || e).split('\n').slice(0, 4).join(' | ').slice(0, 600));
     } finally {
       done = true;
       busy.delete(room);
       clearInterval(beat);
     }
 
+    if (sessionChanged) {
+      await sessions.save(room, session);
+      broadcast(room, { t: 'ai', ev: 'session', session });
+    }
     // what this run cost (an estimate from list prices; null when the model has no known price)
     const usd = costOf(usage, price.price);
     const spent = { usage: { ...usage }, usd };
@@ -312,7 +379,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     await audit({ kind: 'run', run: runId, room, user: { sub: user.sub || null, name }, provider: provider.name, model: provider.model,
       ...(auditPrompts ? { prompt: body.prompt } : {}), prompt_chars: body.prompt.length,
       prompt_sha256: crypto.createHash('sha256').update(body.prompt).digest('hex'),
-      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), ...(viewed ? { pages_viewed: viewed } : {}), steps: Math.min(steps, maxSteps), stop, usage, usd, tools: toolCounts, ops: counts, outcome,
+      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), ...(viewed ? { pages_viewed: viewed } : {}), steps: Math.min(steps, maxSteps), stop, usage, usd, ...(facilitating ? { facilitation: true } : {}), ...(layoutFound ? { layout_issues: layoutFound } : {}), tools: toolCounts, ops: counts, outcome,
       ...(error ? { error: error.code } : {}) });
     sse('done', {});
     open = false;
@@ -367,7 +434,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   // text); the cost is a range: reading everything once (written to the cache)
   // up to several tool round trips that read it again from the cache.
   const confirmUsd = Number(env.AI_CONFIRM_USD ?? 0.3);
-  async function estimate(req, res, { body }) {
+  async function estimate(req, res, { room, body }) {
     const bad = checkRequest(body);
     if (bad) return sendJson(res, bad === 'too_large' || bad === 'too_many_files' ? 413 : 400, { error: bad });
     const attached = await readFiles(res, body);
@@ -376,7 +443,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     const tools = attached.docs.length ? [...TOOLS, VIEW_PAGES_TOOL] : TOOLS;
     let tokens = null, exact = false;
     if (typeof provider.countTokens === 'function') {
-      try { tokens = await provider.countTokens({ system: SYSTEM_PROMPT, tools, messages }); exact = tokens != null; } catch { tokens = null; }
+      try { tokens = await provider.countTokens({ system: await systemFor(room, false), tools, messages }); exact = tokens != null; } catch { tokens = null; }
     }
     // PDFs still sent as they are (Claude, "images" reading) are counted by pages
     // (converted PDFs are already text and images in the messages)
@@ -422,7 +489,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     await publish(room, { ev: 'start', run: runId, name, text, via: 'official' });
     let answer = '', usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outcome = 'ok', error = null, blocked = null;
     try {
-      const turn = await provider.turn({ system: r.system, tools: [], messages: r.messages, signal: ctrl.signal });
+      const ri = await roomInstr.get(room);
+      const turn = await provider.turn({ system: r.system + instructionsBlock(admin.instructions, ri && ri.text), tools: [], messages: r.messages, signal: ctrl.signal });
       usage = { ...usage, ...turn.usage };
       answer = turn.content.filter(b => b.type === 'text').map(b => b.text).join('');
       if (turn.stop === 'refusal') outcome = 'refused';
@@ -466,6 +534,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       // the browser shows tokens and the estimated cost (priced: whether a list price is known)
       priced: !!price.price, ...(jpyPerUsd ? { jpyPerUsd } : {}), ...(official ? { officialPanel: true } : {}),
       confirmUsd: Number(env.AI_CONFIRM_USD ?? 0.3),
+      // preset requests and the admin instructions (shown in the panel, ADR 0024)
+      presets: admin.presets, adminInstructions: admin.instructions || null,
       // what the browser may attach (checked again here)
       files: provider ? { max: LIMITS.files, totalBytes: LIMITS.totalBytes, imageBytes: LIMITS.imageBytes,
         pdf: canTakePdf,
@@ -473,6 +543,30 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
         office: !!converter && canTakePdf,
         image: !provider.accepts || provider.accepts.image !== false } : null }),
     chat: async room => (await chatOf(room)).slice(-100),
+    session: room => sessions.get(room),
+    instructions: room => roomInstr.get(room),
+    // POST /api/rooms/:room/ai/instructions { text }: the room's instructions ('' removes them)
+    async setInstructions(req, res, { room, user, body }) {
+      if (!body || typeof body.text !== 'string' || body.text.length > MAX_ROOM) return sendJson(res, 400, { error: `text must be at most ${MAX_ROOM} characters` });
+      const by = String(user.name || 'guest').slice(0, 40);
+      const v = await roomInstr.set(room, body.text, by);
+      broadcast(room, { t: 'ai', ev: 'instructions', instructions: v, by });
+      await audit({ kind: 'instructions', room, user: { sub: user.sub || null, name: by }, chars: v ? v.text.length : 0,
+        ...(auditPrompts && v ? { text: v.text } : {}) });
+      return sendJson(res, 200, { instructions: v });
+    },
+    // POST /api/rooms/:room/ai/session { action: 'end' }: ends the session without the AI
+    async sessionAction(req, res, { room, user, body }) {
+      const s = await sessions.get(room);
+      if (!body || body.action !== 'end') return sendJson(res, 400, { error: 'bad action' });
+      if (!s || s.finished) return sendJson(res, 404, { error: 'no session' });
+      // a run in progress would save its own copy of the session afterwards
+      if (busy.has(room)) return sendJson(res, 409, { error: 'busy' });
+      const next = { ...s, finished: true, summary: s.summary || '', endedBy: String(user.name || 'guest').slice(0, 40) };
+      await sessions.save(room, next);
+      broadcast(room, { t: 'ai', ev: 'session', session: next });
+      return sendJson(res, 200, { session: next });
+    },
     run, report, onLeave, officialRun, estimate,
   };
 }

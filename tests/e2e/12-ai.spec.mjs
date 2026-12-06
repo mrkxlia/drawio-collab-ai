@@ -293,7 +293,10 @@ test('one run per room, stop, viewers, other origins; the API key never reaches 
 
   const cfg = await (await request.get(`${BASE}/api/config`)).json();
   expect(cfg.ai).toEqual({ enabled: true, provider: 'mock', model: 'mock', priced: true, jpyPerUsd: 150, confirmUsd: 0.3,
-    files: { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true, office: false, image: true } });
+    files: { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true, office: false, image: true },
+    // the built-in preset requests, no admin instructions (ADR 0024)
+    presets: expect.any(Array), adminInstructions: null });
+  expect(cfg.ai.presets.map(p => p.label)).toContain('配置を整える');
   for (const s of seen) expect(s).not.toContain(SECRET);
   expect(seen.length).toBeGreaterThan(5);
   await closeAll([A, V]);
@@ -464,6 +467,72 @@ test('PDFs: page text by default, page images when the model asks (view_pages), 
   expect(last.messages[0].content.map(b => b.type)).toEqual(['text', 'document', 'text']);
   expect(last.tools).toEqual(['search_shapes', 'edit_cells']);
   await closeAll([A, B]);
+});
+
+test('facilitation: the AI plans the agenda, the room follows it step by step, decisions and action items, wrap-up', async ({ browser, request }) => {
+  const frame = { op: 'add', id: 'f1', label: 'ステップ 1：課題を出す', x: 40, y: 80, w: 480, h: 260,
+    style: 'rounded=1;whiteSpace=wrap;html=1;fillColor=none;dashed=1;verticalAlign=top;align=left;container=1;' };
+  await script(request, 'facil', [
+    { tools: [
+      { name: 'update_session', input: { agenda: [{ title: '課題を出す', method: '付箋' }, { title: '対策を考える' }, { title: '決める' }], current: 0, digest: 'Web は 1 AZ。' } },
+      { name: 'edit_cells', input: { ops: [frame] } }] },
+    { text: 'ようこそ。まず、今の構成の課題を付箋に書いてください。' },
+  ]);
+  const room = uniqueRoom('ai-facil');
+  const A = await openUser(browser, room, 'alice');
+  const B = await openUser(browser, room, 'bob');
+  await B.page.click('#aiBtn');
+  await A.page.click('#aiBtn');
+  await expect(A.page.locator('#aiSession')).toBeHidden();
+  await A.page.locator('#aiFacilitate summary').click();
+  await A.page.fill('#aiGoal', '[[mock:facil]] 可用性を上げる案を決める');
+  await A.page.click('#aiGoalStart');
+  // everybody sees the session and its agenda; the first step is in progress
+  for (const u of [A, B]) {
+    await expect(u.page.locator('#aiSession')).toBeVisible({ timeout: 15_000 });
+    await expect(u.page.locator('#aiSessionGoal')).toContainText('可用性を上げる案を決める');
+    await expect(u.page.locator('#aiAgenda li')).toHaveCount(3);
+    await expect(u.page.locator('#aiAgenda li[data-status="active"]')).toContainText('課題を出す（付箋）');
+  }
+  await expect(lastRun(A).locator('.ai-answer .text')).toHaveText('ようこそ。まず、今の構成の課題を付箋に書いてください。');
+  // the board change is a proposal as always
+  await lastRun(A).locator('button', { hasText: '適用する' }).click();
+  await expect.poll(() => cellCount(B)).toBe(1);
+  let last = await (await request.get(`${BASE}/__test/ai-last`)).json();
+  expect(last.system).toContain('# Facilitation mode');
+  expect(last.tools).toContain('update_session');
+
+  // bob moves it on (anybody in the room can): the session goes with every request
+  await script(request, 'facil', [
+    { tools: [{ name: 'update_session', input: { done: [0], current: 1, decisions_add: ['Web を 2 AZ にする'] } }] },
+    { text: '課題がそろいました。次は対策です。' },
+  ]);
+  await B.page.locator('#aiSession button', { hasText: '次へ進める' }).click();
+  await expect(A.page.locator('#aiAgenda li[data-status="active"]')).toContainText('対策を考える', { timeout: 15_000 });
+  await expect(A.page.locator('#aiAgenda li[data-status="done"]')).toContainText('課題を出す');
+  await expect(A.page.locator('#aiOutcome')).toContainText('Web を 2 AZ にする');
+  last = await (await request.get(`${BASE}/__test/ai-last`)).json();
+  expect(last.messages[0].content.at(-1).text).toMatch(/^<session goal="\[\[mock:facil\]\] 可用性を上げる案を決める">\n0\. \[active\] 課題を出す[\s\S]*<digest>\nWeb は 1 AZ。/);
+
+  // wrap up
+  await script(request, 'facil', [
+    { tools: [{ name: 'update_session', input: { finished: true, summary: '2 AZ 化を決めた。', actions_add: [{ text: '費用の見積もり', owner: 'bob', due: '12/20' }] } }] },
+    { text: 'まとめました。お疲れさまでした。' },
+  ]);
+  await A.page.locator('#aiSession button', { hasText: 'まとめて終える' }).click();
+  for (const u of [A, B]) {
+    await expect(u.page.locator('#aiSessionState')).toHaveText('進行は終わりました', { timeout: 15_000 });
+    await expect(u.page.locator('#aiOutcome')).toContainText('費用の見積もり（bob、12/20）');
+    await expect(u.page.locator('#aiSession .ai-session-actions')).toBeHidden();
+    await expect(u.page.locator('#aiFacilitate')).toBeVisible(); // a new session can start
+  }
+  // someone who comes later sees the session too
+  const C = await openUser(browser, room, 'carol');
+  await C.page.click('#aiBtn');
+  await expect(C.page.locator('#aiOutcome')).toContainText('2 AZ 化を決めた。');
+  // after the end, requests are normal again
+  expect((await request.post(`${BASE}/api/rooms/${room}/ai/session?name=x`, { data: { action: 'end' }, headers: { Origin: BASE } })).status()).toBe(404);
+  await closeAll([A, B, C]);
 });
 
 test('link mode: view links read the chat but cannot ask, edit links can', async ({ browser, request }) => {

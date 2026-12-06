@@ -288,6 +288,7 @@
   let aiFileLimits = { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true };
   let aiFiles = []; // { name, bytes, data (base64) }
   let aiPriced = false, aiJpyPerUsd = null, aiConfirmUsd = 0.3; // from /api/config
+  let aiPresets = [], aiAdminInstructions = null; // ADR 0024
 
   try {
     const cfg = await fetch('/api/config', { cache: 'no-store' }).then(r => r.json());
@@ -299,6 +300,9 @@
       aiPriced = !!cfg.ai.priced;
       aiJpyPerUsd = cfg.ai.jpyPerUsd || null;
       if (typeof cfg.ai.confirmUsd === 'number') aiConfirmUsd = cfg.ai.confirmUsd;
+      if (Array.isArray(cfg.ai.presets)) aiPresets = cfg.ai.presets;
+      aiAdminInstructions = cfg.ai.adminInstructions || null;
+      if (!view) $('aiInstr').hidden = false;
     }
   } catch { /* no AI */ }
 
@@ -320,8 +324,10 @@
     aiLoaded = true;
     try {
       const r = await fetch(`/api/rooms/${room}/ai/chat?${q()}`, { cache: 'no-store' });
-      const { entries } = await r.json();
+      const { entries, session, instructions } = await r.json();
       for (const e of entries || []) onAiEvent(e, true);
+      renderSession(session || null);
+      renderInstructions(instructions || null);
     } catch { /* ignore */ }
   }
 
@@ -424,6 +430,12 @@
 
   // Entries from the server (live over the WebSocket, or the stored chat).
   function onAiEvent(e, stored = false) {
+    if (e && e.ev === 'session') { renderSession(e.session); return; }
+    if (e && e.ev === 'instructions') {
+      renderInstructions(e.instructions || null);
+      if (!stored && e.by && e.by !== name) toast(`${e.by} さんが、この部屋の AI への指示を${e.instructions ? '変更' : '削除'}しました`);
+      return;
+    }
     if (!e || typeof e.run !== 'string') return;
     if (e.ev === 'start') {
       const r = runItem(e.run, e);
@@ -518,7 +530,133 @@
     }
   }
 
-  async function ask(prompt, files = []) {
+  // ---------- the room's instructions and the preset requests (ADR 0024) ----------
+  let instrSaved = '';
+  function renderInstructions(v) {
+    instrSaved = v ? v.text : '';
+    // not while the person is typing
+    if (document.activeElement !== $('aiInstrText')) $('aiInstrText').value = instrSaved;
+    $('aiInstrState').textContent = instrSaved ? '（設定あり）' : '';
+    $('aiInstrMeta').textContent = v ? `${v.by || '誰か'} さんが ${new Date(v.at).toLocaleString('ja-JP', { dateStyle: 'short', timeStyle: 'short' })} に保存。部屋の全員の依頼に使われます`
+      : '部屋の全員の依頼に使われます';
+    $('aiInstrAdmin').hidden = !aiAdminInstructions;
+    $('aiInstrAdmin').textContent = aiAdminInstructions ? '管理者の指示（全部屋）：\n' + aiAdminInstructions : '';
+  }
+  $('aiInstrSave').onclick = async () => {
+    const text = $('aiInstrText').value.trim();
+    try {
+      const r = await fetch(`/api/rooms/${room}/ai/instructions?${q({ name })}`, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+      if (!r.ok) throw new Error(String(r.status));
+      renderInstructions((await r.json()).instructions);
+      toast(text ? 'この部屋の AI への指示を保存しました' : 'この部屋の AI への指示を削除しました');
+    } catch { toast('指示を保存できませんでした', [], 'warn'); }
+  };
+
+  const PRESET_KEY = 'collab-ai-presets';
+  // whatever is in localStorage (another version, an extension) must not break the page
+  const myPresets = () => {
+    try {
+      const v = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+      return Array.isArray(v) ? v.filter(p => p && typeof p.label === 'string' && typeof p.prompt === 'string') : [];
+    } catch { return []; }
+  };
+  function renderPresets() {
+    const sel = $('aiPreset');
+    const group = (label, list, kind) => {
+      if (!list.length) return null;
+      const g = document.createElement('optgroup');
+      g.label = label;
+      list.forEach((p, i) => { const o = document.createElement('option'); o.value = kind + ':' + i; o.textContent = p.label; g.append(o); });
+      return g;
+    };
+    const first = document.createElement('option');
+    first.value = '';
+    first.textContent = '定型の依頼…';
+    sel.replaceChildren(first, ...[group('既定', aiPresets, 'a'), group('自分用', myPresets(), 'm')].filter(Boolean));
+    $('aiPresetDelete').hidden = true;
+  }
+  renderPresets();
+  $('aiPreset').onchange = () => {
+    const [kind, i] = $('aiPreset').value.split(':');
+    const p = kind === 'a' ? aiPresets[i] : kind === 'm' ? myPresets()[i] : null;
+    $('aiPresetDelete').hidden = kind !== 'm';
+    if (!p) return;
+    $('aiInput').value = p.prompt;
+    $('aiInput').focus();
+  };
+  $('aiPresetSave').onclick = () => {
+    const prompt = $('aiInput').value.trim();
+    if (!prompt) { toast('保存する依頼を入力欄に書いてください'); $('aiInput').focus(); return; }
+    const label = (window.prompt('定型の名前', prompt.slice(0, 20)) || '').trim().slice(0, 40);
+    if (!label) return;
+    const list = myPresets().filter(p => p.label !== label);
+    list.push({ label, prompt: prompt.slice(0, 4000) });
+    try { localStorage.setItem(PRESET_KEY, JSON.stringify(list.slice(-30))); } catch { toast('保存できませんでした', [], 'warn'); return; }
+    renderPresets();
+    toast(`定型「${label}」を保存しました（このブラウザだけ）`);
+  };
+  $('aiPresetDelete').onclick = () => {
+    const [kind, i] = $('aiPreset').value.split(':');
+    if (kind !== 'm') return;
+    const list = myPresets();
+    const p = list[i];
+    if (!p || !confirm(`定型「${p.label}」を削除しますか？`)) return;
+    list.splice(Number(i), 1);
+    try { localStorage.setItem(PRESET_KEY, JSON.stringify(list)); } catch { /* ignore */ }
+    renderPresets();
+  };
+
+  // ---------- facilitation (進行モード, ADR 0022) ----------
+  function renderSession(s) {
+    const box = $('aiSession');
+    const editable = !view && !$('aiForm').hidden;
+    $('aiFacilitate').hidden = !editable || !!(s && !s.finished);
+    box.hidden = !s;
+    if (!s) return;
+    box.dataset.finished = s.finished ? '1' : '0';
+    $('aiSessionState').textContent = s.finished ? '進行は終わりました' : '進行中';
+    $('aiSessionGoal').textContent = '目的：' + (s.goal || '');
+    const ol = $('aiAgenda');
+    ol.replaceChildren(...(s.agenda || []).map(a => {
+      const li = el('li', '', a.title + (a.method ? `（${a.method}）` : ''));
+      li.dataset.status = a.status;
+      if (a.purpose) li.title = a.purpose;
+      return li;
+    }));
+    if (!(s.agenda || []).length) ol.replaceChildren(el('li', '', 'AI が進め方を考えています…'));
+    const out = $('aiOutcome');
+    out.replaceChildren();
+    const list = (label, items) => {
+      if (!items.length) return;
+      const ul = el('ul');
+      for (const t of items) ul.append(el('li', '', t));
+      out.append(el('div', 'label', label), ul);
+    };
+    list('決まったこと', s.decisions || []);
+    list('宿題', (s.actions || []).map(a => a.text + (a.owner ? `（${a.owner}` + (a.due ? `、${a.due}` : '') + '）' : a.due ? `（${a.due}）` : '')));
+    if (s.finished && s.summary) out.append(el('p', 'hint', s.summary));
+    box.querySelectorAll('.ai-session-actions button').forEach(b => { b.hidden = !editable; });
+  }
+  for (const b of document.querySelectorAll('#aiSession [data-ask]')) {
+    b.onclick = () => { if (!aiCtrl && !aiFilesBusy) ask(b.dataset.ask, aiFiles.slice()); };
+  }
+  $('aiGoalStart').onclick = () => {
+    const goal = $('aiGoal').value.trim();
+    if (!goal) { $('aiGoal').focus(); return; }
+    if (aiCtrl || aiFilesBusy) return;
+    ask('進行をお願いします。目的：' + goal, aiFiles.slice(), { facilitate: { goal } }).then(() => { $('aiGoal').value = ''; });
+  };
+  $('aiSessionEnd').onclick = async () => {
+    if (!confirm('AI を使わずに進行を終えます。よろしいですか？')) return;
+    try {
+      const r = await fetch(`/api/rooms/${room}/ai/session?${q({ name })}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'end' }) });
+      if (r.status === 409) toast('AI の応答中です。終わってからもう一度押してください', [], 'warn');
+    } catch { toast('進行を終えられませんでした', [], 'warn'); }
+  };
+
+  async function ask(prompt, files = [], extra = {}) {
     const c = collab();
     const ctx = c && c.ai && c.ai.context();
     if (!ctx) { toast('図の準備ができていません。接続を確認してください', [], 'warn'); return; }
@@ -536,7 +674,7 @@
       if (a1) history.push({ name: 'AI', text: a1.slice(0, 1000) });
     }
     const reading = files.some(f => /\.pdf$/i.test(f.name) || (aiFileLimits.office && /\.(pptx?|docx?|xlsx?)$/i.test(f.name))) ? $('aiReading').value : undefined;
-    const body = { prompt, sid: mySid, history: history.slice(-6), ...(reading ? { reading } : {}),
+    const body = { prompt, sid: mySid, history: history.slice(-6), ...(reading ? { reading } : {}), ...extra,
       context: { text: ctx.text, ids: ctx.ids, selection: ctx.selection, pageName: ctx.pageName },
       ...(files.length ? { attachments: files.map(f => ({ name: f.name, data: f.data })) } : {}) };
     // large requests (attachments, a big diagram): show what it would cost first,
@@ -604,6 +742,8 @@
         } else if (ev === 'tool' && run) {
           const r = aiRuns.get(run);
           if (d.name === 'search_shapes') setStatus(r, `図形を探しています（${d.query}）…`);
+          else if (d.name === 'update_session') setStatus(r, '進め方を更新しています…');
+          else if (d.name === 'layout_check') setStatus(r, `配置を点検して直しています（重なりなど ${d.issues} 件）…`);
           else if (d.name === 'view_pages') setStatus(r, `資料のページを画像で見ています（${(d.pages || []).map(n => 'p.' + n).join('・')}）…`);
           else if (d.rejected) setStatus(r, `提案を直しています（${d.rejected} 件の問題）…`);
           else setStatus(r, `提案を作っています（${d.ops} 操作）…`);
@@ -665,6 +805,8 @@
       li.append(el('span', 'name', f.name), el('span', 'size', kb(f.bytes)), x);
       ul.append(li);
     });
+    // no Office converter here: saving as PDF lets the model see slides as images too (ADR 0021)
+    $('aiOfficeHint').hidden = !!aiFileLimits.office || !aiFiles.some(f => /\.(pptx|docx|xlsx)$/i.test(f.name));
     // how PDFs are read: only when one is attached
     $('aiReadingRow').hidden = !aiFiles.some(f => /\.pdf$/i.test(f.name) || (aiFileLimits.office && /\.(pptx?|docx?|xlsx?)$/i.test(f.name)));
   }
@@ -774,6 +916,17 @@
   // ---------- open a .drawio file from this computer ----------
   // Replaces the room's diagram with the file's, as one edit everybody gets
   // (Ctrl+Z undoes it); the state before is kept as a named version.
+  // 線を整える (ADR 0023): edges around shapes and apart, without the AI
+  if (!view) $('tidy').hidden = false;
+  $('tidy').onclick = () => {
+    let r = null;
+    try { r = collab() && collab().tidyEdges && collab().tidyEdges(); } catch { r = null; }
+    if (!r) { toast('図の準備ができていません', [], 'warn'); return; }
+    if (!r.edges) toast(r.selection ? '選択に線がありません' : 'このページに線がありません');
+    else toast(`${r.selection ? '選択した' : 'ページの'}線 ${r.routed} 本を引き直しました` +
+      (r.limited ? `（図が大きいため ${r.limited} 本は引き直していません。線を選んで押すと、その線だけ引き直せます）`
+        : r.routed < r.edges ? `（曲線・図形につながっていない線など ${r.edges - r.routed} 本はそのまま）` : '') + '。Ctrl+Z で戻せます');
+  };
   if (!view) $('openFile').hidden = false;
   $('openFile').onclick = () => $('openFileInput').click();
   $('openFileInput').onchange = async () => {

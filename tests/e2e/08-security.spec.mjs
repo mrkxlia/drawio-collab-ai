@@ -66,6 +66,41 @@ test('malformed messages are ignored and floods are cut off', async ({ request }
   expect(await closed).toBe(1008);
 });
 
+test('a broken handshake or an oversized / malformed frame never stops the server', async ({ request }) => {
+  const net = await import('node:net');
+  const raw = text => new Promise(resolve => {
+    const sock = net.connect(PORT, 'localhost', () => sock.write(text));
+    let got = '';
+    sock.on('data', d => { got += d; });
+    sock.on('close', () => resolve(got));
+    sock.on('error', () => resolve(got));
+    setTimeout(() => sock.destroy(), 2000);
+  });
+  // a URL that new URL() cannot read, before any authentication
+  const bad = await raw(`GET //[ HTTP/1.1\r\nHost: localhost:${PORT}\r\nOrigin: ${ORIGIN}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n');
+  expect(bad).toMatch(/^HTTP\/1\.1 400/);
+  expect((await request.get('/healthz')).ok()).toBe(true);
+
+  const dv = await drawioVersion(request);
+  // a frame over the 8 MB limit: the connection is closed (1009), the server stays up
+  const c = await connect(uniqueRoom('sec9'), { dv }).result;
+  expect(c.open).toBe(true);
+  const closed = new Promise(resolve => c.ws.on('close', code => resolve(code)));
+  c.ws.send('x'.repeat(9 * 1024 * 1024));
+  expect(await closed).toBe(1009);
+  // a frame with an invalid opcode
+  const d = await connect(uniqueRoom('sec9'), { dv }).result;
+  expect(d.open).toBe(true);
+  const closed2 = new Promise(resolve => d.ws.on('close', code => resolve(code)));
+  d.ws._socket.write(Buffer.from([0x83, 0x80, 0, 0, 0, 0])); // opcode 3 (reserved), masked, empty
+  expect(await closed2).toBe(1002);
+  expect((await request.get('/healthz')).ok()).toBe(true);
+  const e = await connect(uniqueRoom('sec9'), { dv }).result;
+  expect(e.open).toBe(true);
+  e.ws.close();
+});
+
 test('rooms are limited in size', async ({ request }) => {
   const dv = await drawioVersion(request);
   const room = uniqueRoom('sec4');

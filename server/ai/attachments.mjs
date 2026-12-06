@@ -183,13 +183,60 @@ function decodeXml(s) {
 }
 
 // Tokens of an XML document: [kind, tagName, attrs] with kind 'open' | 'close' | 'empty' | 'text'.
+// A hand-written scanner in linear time: a regular expression for tags with
+// quoted attributes takes quadratic time on a part full of unclosed "<a "
+// (a 270-byte docx blocked the server for 15 s). Anything unclosed ends the
+// document (real Office XML never has that).
+const NAME = /[A-Za-z_][\w:.-]*/y;
 function* tokens(xml) {
-  const re = /<(\/?)([A-Za-z_][\w:.-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>|<\?[^>]*\?>|<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|([^<]+)/g;
-  let m;
-  while ((m = re.exec(xml))) {
-    if (m[6] != null) yield ['text', null, decodeXml(m[6])];
-    else if (m[5] != null) yield ['text', null, m[5]];
-    else if (m[2]) yield [m[1] ? 'close' : m[4] ? 'empty' : 'open', m[2], m[3] || ''];
+  const n = xml.length;
+  let i = 0;
+  while (i < n) {
+    if (xml[i] !== '<') {
+      let j = xml.indexOf('<', i);
+      if (j < 0) j = n;
+      yield ['text', null, decodeXml(xml.slice(i, j))];
+      i = j;
+      continue;
+    }
+    if (xml.startsWith('<!--', i)) {
+      const j = xml.indexOf('-->', i + 4);
+      if (j < 0) return;
+      i = j + 3;
+      continue;
+    }
+    if (xml.startsWith('<![CDATA[', i)) {
+      const j = xml.indexOf(']]>', i + 9);
+      if (j < 0) return;
+      yield ['text', null, xml.slice(i + 9, j)];
+      i = j + 3;
+      continue;
+    }
+    if (xml[i + 1] === '?' || xml[i + 1] === '!') {
+      const j = xml.indexOf('>', i + 2);
+      if (j < 0) return;
+      i = j + 1;
+      continue;
+    }
+    const close = xml[i + 1] === '/';
+    NAME.lastIndex = i + (close ? 2 : 1);
+    const m = NAME.exec(xml);
+    if (!m) { i++; continue; } // a stray "<": skip it
+    // attributes up to the first ">" outside quotes
+    let k = NAME.lastIndex;
+    while (k < n && xml[k] !== '>') {
+      if (xml[k] === '"' || xml[k] === "'") {
+        const q = xml.indexOf(xml[k], k + 1);
+        if (q < 0) return;
+        k = q + 1;
+      } else k++;
+    }
+    if (k >= n) return;
+    let attrs = xml.slice(NAME.lastIndex, k);
+    const empty = attrs.endsWith('/');
+    if (empty) attrs = attrs.slice(0, -1);
+    yield [close ? 'close' : empty ? 'empty' : 'open', m[0], attrs];
+    i = k + 1;
   }
 }
 function attr(attrs, name) {

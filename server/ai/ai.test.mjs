@@ -762,3 +762,56 @@ test('Office files: text as before, plus pages as images through the converter; 
   assert.equal(officeConverter({}), null);
   await assert.rejects(conv.toPdf(Buffer.from('x'), 'exe', { fetchImpl: okFetch }), /not an office file/);
 });
+
+// ---------- facilitation mode (facilitation.mjs) ----------
+import { newSession, applySessionUpdate, sessionBlock } from './facilitation.mjs';
+
+test('facilitation session: agenda, steps, decisions and actions, finishing; what the model sees', () => {
+  let s = newSession('可用性を上げる案を決める', 'alice');
+  const set = input => { const r = applySessionUpdate(s, input); if (r.error) throw new Error(r.error); s = r.session; };
+  set({ agenda: [{ title: '課題を出す', method: '付箋' }, { title: '対策を考える' }, { title: '決める' }], current: 0, digest: '資料：Web は 1 AZ。' });
+  assert.deepEqual(s.agenda.map(a => a.status), ['active', 'todo', 'todo']);
+  set({ done: [0], current: 1, decisions_add: ['Web を 2 AZ にする'], actions_add: [{ text: '見積もり', owner: 'bob', due: '12/20' }, { owner: 'x' }] });
+  assert.deepEqual(s.agenda.map(a => a.status), ['done', 'active', 'todo']);
+  assert.deepEqual(s.actions, [{ text: '見積もり', owner: 'bob', due: '12/20' }]);
+  const b = sessionBlock(s);
+  assert.match(b, /^<session goal="可用性を上げる案を決める">\n0\. \[done\] 課題を出す \(how: 付箋\)\n1\. \[active\] 対策を考える/);
+  assert.match(b, /<digest>\n資料：Web は 1 AZ。\n<\/digest>/);
+  assert.match(b, /Decisions so far:\n- Web を 2 AZ にする/);
+  assert.match(b, /- 見積もり \(bob\) \[12\/20\]/);
+  // bad input is refused with a reason the model can act on; nothing changes
+  assert.match(applySessionUpdate(s, { current: 7 }).error, /current must be a step number/);
+  assert.match(applySessionUpdate(s, { agenda: [] }).error, /1 to 8 steps/);
+  assert.match(applySessionUpdate(null, {}).error, /no facilitation session/);
+  set({ finished: true, summary: '2 AZ 化を決めた' });
+  assert.equal(s.finished, true);
+  assert.deepEqual(s.agenda.map(a => a.status), ['done', 'done', 'todo']);
+  // markup in the people's words stays text
+  assert.match(sessionBlock(newSession('<b>x</b>', 'a')), /goal="&lt;b&gt;x&lt;\/b&gt;"/);
+});
+
+test('Anthropic adapter: a broken tool input (invalid JSON) is asked again without eager input streaming', async () => {
+  const srv = await fakeServer((r, res) => {
+    const eagerOn = r.body.tools.some(t => t.eager_input_streaming);
+    if (eagerOn) {
+      // a tool input with an invalid escape: the SDK cannot parse it
+      return sse(res, [['message_start', { type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', model: 'x', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 1 } } }],
+        ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't1', name: 'search_shapes', input: {} } }],
+        ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"query": "aws \\q ec2"}' } }],
+        ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+        ['message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 9 } }],
+        ['message_stop', { type: 'message_stop' }]]);
+    }
+    return sse(res, anthropicEvents([{ type: 'tool_use', id: 't2', name: 'search_shapes', input: { query: 'aws ec2' } }], 'tool_use'));
+  });
+  process.env.ANTHROPIC_API_KEY = 'sk-test';
+  try {
+    const p = await createClaudeProvider({ AI_BASE_URL: srv.url, AI_MAX_RETRIES: '0', AI_FALLBACKS: '0' });
+    const turn = await p.turn({ system: 'S', tools: TOOLS, messages: [{ role: 'user', content: 'x' }] });
+    assert.deepEqual(turn.content.find(b => b.type === 'tool_use').input, { query: 'aws ec2' });
+    assert.equal(srv.requests.length, 2);
+    assert.ok(srv.requests[0].body.tools.every(t => t.eager_input_streaming));
+    assert.ok(srv.requests[1].body.tools.every(t => !t.eager_input_streaming));
+  } finally { await srv.close(); }
+});
+

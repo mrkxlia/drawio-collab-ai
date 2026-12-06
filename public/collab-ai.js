@@ -120,6 +120,212 @@
         c.source ? c.source.id : null, c.target ? c.target.id : null]);
     }
 
+    // ---------- edge routing (collab-route.js, ADR 0023) ----------
+    // Routing runs on the page (the UI waits): shapes x edges is kept under
+    // ROUTE_BUDGET, about 2 s at worst (random long edges; measured 2026-12-07).
+    var MAX_ROUTE_EDGES = 400, MAX_ROUTE_VERTICES = 1500, ROUTE_BUDGET = 8000;
+    var routeLimited = 0; // edges left out by the budget in the last routeEdges call
+    function isContainer(m, c) {
+      var st = c.style || '';
+      return /(^|;)(container=1|swimlane|group)(;|$)/.test(st) || /(^|;)shape=(swimlane|table|tableRow)(;|$)/.test(st) ||
+        hasVertexChild(m, c);
+    }
+    function hasVertexChild(m, c) {
+      for (var i = 0; i < m.getChildCount(c); i++) if (m.isVertex(m.getChildAt(c, i))) return true;
+      return false;
+    }
+    // height of a label drawn under the shape (icons), or 0
+    function labelBelow(c) {
+      if (styleGet(c.style, 'verticalLabelPosition') !== 'bottom') return 0;
+      var t = labelOf(c);
+      if (!t) return 0;
+      var size = Number(styleGet(c.style, 'fontSize')) || 12;
+      return t.split('\n').length * Math.round(size * 1.25) + 6;
+    }
+    // the title of a frame (a VPC, a subnet, a group) written inside its top edge: lines keep off it
+    function containerLabelBox(c, b) {
+      var st = c.style || '';
+      if (styleGet(st, 'verticalAlign') !== 'top' || /(^|;)swimlane(;|$)/.test(st) || styleGet(st, 'shape') === 'swimlane') return null;
+      var t = labelOf(c);
+      if (!t) return null;
+      var size = Number(styleGet(st, 'fontSize')) || 12;
+      var tw, th;
+      try {
+        var r = mxUtils.getSizeForString(t, size, styleGet(st, 'fontFamily') || 'Helvetica');
+        tw = r.width; th = r.height;
+      } catch (e) {
+        tw = t.length * size * 0.8; th = size * 1.3 * t.split('\n').length;
+      }
+      tw = Math.min(tw + 8, b.w); th += 6;
+      var sp = Number(styleGet(st, 'spacing')) || 2;
+      var y = b.y + (Number(styleGet(st, 'spacingTop')) || 0) + sp;
+      var align = styleGet(st, 'align') || 'center', x;
+      if (align === 'left') x = b.x + (Number(styleGet(st, 'spacingLeft')) || 0) + sp;
+      else if (align === 'right') x = b.x + b.w - (Number(styleGet(st, 'spacingRight')) || 0) - sp - tw;
+      else x = b.x + (b.w - tw) / 2;
+      return { id: 'label:' + c.id, x: x, y: y, w: tw, h: th, obstacle: true };
+    }
+    // edges the router may draw: orthogonal ones (or straight ones when asked), not curved
+    function routable(c, convert) {
+      var es = styleGet(c.style, 'edgeStyle');
+      if (styleGet(c.style, 'curved') === '1') return false;
+      if (es === 'orthogonalEdgeStyle' || es === 'elbowEdgeStyle') return true;
+      return !!convert && (es == null || es === '');
+    }
+    function absOrigin(c) { // absolute top-left of a cell's coordinate space (its parent's content)
+      var x = 0, y = 0;
+      for (var p = c.parent; p && p.geometry && p.vertex; p = p.parent) { x += p.geometry.x; y += p.geometry.y; }
+      return { x: x, y: y };
+    }
+    /**
+     * Routes the given edges of model m (the live graph's model or a proposal's).
+     * pathOf(edge) gives the drawn path of another edge if known (live graph).
+     * Returns the edges it changed.
+     */
+    function routeEdges(m, rootCell, edges, pathOf, convert) {
+      if (!window.CollabRoute || !edges.length) return [];
+      var boxes = [], vById = Object.create(null), others = [];
+      var walk = function (c) {
+        for (var i = 0; i < m.getChildCount(c); i++) {
+          var ch = m.getChildAt(c, i);
+          if (m.isVertex(ch) && ch.geometry && !ch.geometry.relative) {
+            var b = absBounds(ch);
+            if (b && b.w > 0 && b.h > 0) {
+              var box = { id: String(ch.id), x: b.x, y: b.y, w: b.w, h: b.h, obstacle: !isContainer(m, ch), below: labelBelow(ch) };
+              boxes.push(box);
+              vById[box.id] = box;
+              if (!box.obstacle) { var lb = containerLabelBox(ch, b); if (lb) boxes.push(lb); }
+            }
+          } else if (m.isEdge(ch)) {
+            others.push(ch);
+          }
+          walk(ch);
+        }
+      };
+      walk(rootCell);
+      var all = edges.filter(function (e) {
+        return e && e.source && e.target && vById[String(e.source.id)] && vById[String(e.target.id)] &&
+          routable(e, typeof convert === 'function' ? convert(e) : convert);
+      });
+      var max = boxes.length > MAX_ROUTE_VERTICES ? 0
+        : Math.min(MAX_ROUTE_EDGES, Math.max(5, Math.floor(ROUTE_BUDGET / Math.max(1, boxes.length))));
+      var list = all.slice(0, max);
+      routeLimited = all.length - list.length;
+      var want = Object.create(null);
+      list.forEach(function (e) { want[String(e.id)] = true; });
+      if (!list.length) return [];
+      // the other edges as they are drawn (or roughly: through their waypoints, with a bend in the middle)
+      var fixed = [];
+      others.forEach(function (e) {
+        if (want[String(e.id)]) return;
+        var p = pathOf && pathOf(e);
+        if (!p) {
+          var s = e.source && vById[String(e.source.id)], t = e.target && vById[String(e.target.id)];
+          if (!s || !t) return;
+          var o = absOrigin(e);
+          var pts = (e.geometry && e.geometry.points || []).map(function (q) { return { x: q.x + o.x, y: q.y + o.y }; });
+          var a = { x: s.x + s.w / 2, y: s.y + s.h / 2 }, z = { x: t.x + t.w / 2, y: t.y + t.h / 2 };
+          if (!pts.length) {
+            var mx = (a.x + z.x) / 2;
+            pts = [{ x: mx, y: a.y }, { x: mx, y: z.y }];
+          }
+          p = [a].concat(pts, [z]);
+        }
+        fixed.push(p);
+      });
+      var res = window.CollabRoute.route(boxes, list.map(function (e) {
+        return { id: String(e.id), source: String(e.source.id), target: String(e.target.id) };
+      }), fixed);
+      var changed = [];
+      list.forEach(function (e) {
+        var r = res[String(e.id)];
+        if (!r) return;
+        var o = absOrigin(e);
+        var styl = styleList(e.style);
+        var set = { edgeStyle: 'orthogonalEdgeStyle', exitX: r.exit.x, exitY: r.exit.y, exitDx: 0, exitDy: 0,
+          entryX: r.entry.x, entryY: r.entry.y, entryDx: 0, entryDy: 0 };
+        for (var k in set) {
+          var v = String(set[k]), found = false;
+          for (var j = 0; j < styl.length; j++) if (styl[j][0] === k) { styl[j] = [k, v]; found = true; }
+          if (!found) styl.push([k, v]);
+        }
+        m.setStyle(e, styleString(styl));
+        var g = e.geometry ? e.geometry.clone() : new mxGeometry();
+        g.relative = true;
+        g.points = r.points.map(function (q) { return new mxPoint(Math.round(q.x - o.x), Math.round(q.y - o.y)); });
+        m.setGeometry(e, g);
+        changed.push(e);
+      });
+      return changed;
+    }
+    // "線を整える": the selected edges, else every edge of the current page; one undoable change
+    function tidyEdges() {
+      if (!I.isReady() || api.viewOnly) return null;
+      var m = graph.model;
+      var sel = graph.getSelectionCells().filter(function (c) { return m.isEdge(c); });
+      var edges = sel;
+      if (!edges.length) {
+        edges = [];
+        (function walk(c) {
+          for (var i = 0; i < m.getChildCount(c); i++) {
+            var ch = m.getChildAt(c, i);
+            if (m.isEdge(ch)) edges.push(ch);
+            walk(ch);
+          }
+        })(m.root);
+      }
+      var view = graph.view, s = view.scale, tr = view.translate;
+      var pathOf = function (e) {
+        var st = view.getState(e);
+        if (!st || !st.absolutePoints || st.absolutePoints.length < 2) return null;
+        return st.absolutePoints.map(function (p) { return p ? { x: p.x / s - tr.x, y: p.y / s - tr.y } : null; })
+          .filter(Boolean);
+      };
+      var changed = [];
+      m.beginUpdate();
+      try { changed = routeEdges(m, m.root, edges, pathOf, true); } finally { m.endUpdate(); }
+      return { edges: edges.length, routed: changed.length, limited: routeLimited, selection: sel.length > 0 };
+    }
+
+    function routeProposal(m, rootCell, touched, moved, rewired) {
+      var added = Object.create(null);
+      touched.add.forEach(function (id) { added[id] = true; });
+      var movedOrInside = function (c) {
+        for (var p = c; p && p !== rootCell; p = p.parent) if (moved[String(p.id)]) return true;
+        return false;
+      };
+      var edges = [], movedBoxes = [];
+      (function walk(c) {
+        for (var i = 0; i < m.getChildCount(c); i++) {
+          var ch = m.getChildAt(c, i);
+          if (m.isEdge(ch)) edges.push(ch);
+          else if (m.isVertex(ch) && movedOrInside(ch) && !hasVertexChild(m, ch)) { var b = absBounds(ch); if (b) movedBoxes.push(b); }
+          walk(ch);
+        }
+      })(rootCell);
+      var center = function (c) { var b = absBounds(c); return b && { x: b.x + b.w / 2, y: b.y + b.h / 2 }; };
+      var pick = edges.filter(function (e) {
+        var id = String(e.id);
+        if (added[id] || rewired[id]) return true;
+        if ((e.source && movedOrInside(e.source)) || (e.target && movedOrInside(e.target))) return true;
+        // a drawn edge across a new or moved shape (roughly: through its waypoints)
+        if (!e.source || !e.target || !movedBoxes.length) return false;
+        var a = center(e.source), z = center(e.target);
+        if (!a || !z) return false;
+        var o = absOrigin(e);
+        var pts = [a].concat((e.geometry && e.geometry.points || []).map(function (q) { return { x: q.x + o.x, y: q.y + o.y }; }), [z]);
+        if (pts.length === 2) pts = [a, { x: (a.x + z.x) / 2, y: a.y }, { x: (a.x + z.x) / 2, y: z.y }, z];
+        var sb = absBounds(e.source), tb = absBounds(e.target);
+        return movedBoxes.some(function (b) {
+          if ((sb && b.x === sb.x && b.y === sb.y) || (tb && b.x === tb.x && b.y === tb.y)) return false;
+          for (var i = 0; i + 1 < pts.length; i++) if (window.CollabRoute.segmentHitsBox(pts[i], pts[i + 1], b)) return true;
+          return false;
+        });
+      });
+      // the AI's own edges may be turned into orthogonal ones; people's edges only when they already are
+      return routeEdges(m, rootCell, pick, null, function (e) { return !!(added[String(e.id)] || rewired[String(e.id)]); });
+    }
+
     // ---------- context for the model ----------
     function context() {
       if (!I.isReady() || api.viewOnly) return null;
@@ -229,6 +435,7 @@
       var prefix = 'ai' + String(runId).replace(/[^A-Za-z0-9]/g, '').slice(0, 8) + '-';
       var touched = { add: [], update: [], delete: [] };
       var deletedBounds = [];
+      var moved = Object.create(null), rewired = Object.create(null); // for the edge routing
       var realId = function (s) { return created[s] || ctx.real[s] || null; };
       var cellOf = function (s) { var r = realId(s); return r ? m.getCell(r) : null; };
       var fail = function (i, why) { throw new Error('操作 ' + (i + 1) + ': ' + why); };
@@ -263,6 +470,7 @@
             cell.setVertex(true);
             cell.setId(rid);
             m.add(parent || m.getCell(ctx.layerId) || m.root.getChildAt(0), cell);
+            moved[rid] = true;
           }
           created[o.id] = String(cell.getId());
           touched.add.push(String(cell.getId()));
@@ -299,10 +507,15 @@
             if (o.w !== undefined && o.w > 0) g.width = o.w;
             if (o.h !== undefined && o.h > 0) g.height = o.h;
             m.setGeometry(c, g);
+            moved[String(c.id)] = true;
           }
-          if (parent && parent !== c.parent) m.add(parent, c);
-          if (c.edge && o.source !== undefined) { var s2 = cellOf(o.source); if (s2) m.setTerminal(c, s2, true); }
-          if (c.edge && o.target !== undefined) { var t2 = cellOf(o.target); if (t2) m.setTerminal(c, t2, false); }
+          if (parent && parent !== c.parent) {
+            // never into its own content (the server rejects that too)
+            for (var anc = parent; anc; anc = anc.parent) if (anc === c) fail(i, '図形を自分の中に入れることはできません');
+            m.add(parent, c); moved[String(c.id)] = true;
+          }
+          if (c.edge && o.source !== undefined) { var s2 = cellOf(o.source); if (s2) { m.setTerminal(c, s2, true); rewired[String(c.id)] = true; } }
+          if (c.edge && o.target !== undefined) { var t2 = cellOf(o.target); if (t2) { m.setTerminal(c, t2, false); rewired[String(c.id)] = true; } }
           if (touched.add.indexOf(String(c.id)) < 0 && touched.update.indexOf(String(c.id)) < 0) touched.update.push(String(c.id));
         } else if (o.op === 'delete') {
           var d = cellOf(o.id);
@@ -331,8 +544,17 @@
           fail(i, '不明な操作です');
         }
       });
+      // lines around shapes and apart from each other: new and rewired edges, edges of
+      // shapes that moved, and drawn edges that now run across a new or moved shape
+      var routed = [];
+      // a routing failure leaves the edges as the model wrote them (draw.io draws them); say so in the console
+      try { routed = routeProposal(m, page.root, touched, moved, rewired); } catch (e) { routed = []; console.error('edge routing failed', e); }
+      routed.forEach(function (e) {
+        var id = String(e.id);
+        if (touched.add.indexOf(id) < 0 && touched.update.indexOf(id) < 0) touched.update.push(id);
+      });
       var counts = { add: touched.add.length, update: touched.update.length, delete: touched.delete.length };
-      return { pages: pages, page: page, pageId: ctx.pageId, touched: touched, deletedBounds: deletedBounds, counts: counts, model: m };
+      return { pages: pages, routed: routed.length, page: page, pageId: ctx.pageId, touched: touched, deletedBounds: deletedBounds, counts: counts, model: m };
     }
 
     // ---------- preview ----------
@@ -535,6 +757,7 @@
     graph.model.addListener(mxEvent.CHANGE, function () { if (highlights.length) setTimeout(drawOutlines, 0); });
 
     // ---------- API for room.js ----------
+    api.tidyEdges = tidyEdges;
     api.ai = {
       context: context,
 

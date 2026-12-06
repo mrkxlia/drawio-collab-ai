@@ -6,8 +6,9 @@ import path from 'node:path';
 import { assertRoomId, LocalBlobs } from './storage.mjs';
 
 // ---------- op log ----------
-// Every sequenced op is appended to data/oplog/<room>.jsonl before it is
-// relayed, so a crash loses nothing that a client saw as confirmed. The first
+// Every sequenced op is appended to data/oplog/<room>.jsonl right when it is
+// relayed (write-behind: the relay does not wait for the disk, ADR 0006), so a
+// crash loses at most the last moments of ops, not a whole save interval. The first
 // line records the seq of the snapshot the log continues from. When a newer
 // snapshot is saved, the log is compacted to the ops after it.
 //   {"snapshotSeq":120}

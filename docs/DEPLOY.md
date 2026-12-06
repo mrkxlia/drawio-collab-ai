@@ -17,7 +17,8 @@
 | 図（部屋ごとの最新） | `DATA_DIR/<部屋>.drawio` | `s3://<S3_BUCKET>/<S3_PREFIX>diagrams/<部屋>.drawio` |
 | 版の履歴 | `DATA_DIR/history/<部屋>/` | `s3://<S3_BUCKET>/<S3_PREFIX>history/<部屋>/` |
 | 同期の op ログ（保存前の編集の復旧用） | `DATA_DIR/oplog/` | `DATA_DIR/oplog/`（ローカル） |
-| AI のチャット・監査ログ | `DATA_DIR/ai/`・`DATA_DIR/audit/` | 同左（ローカル）。`AI_AUDIT_STDOUT=1` で監査ログを標準出力にも書く |
+| AI のチャット・進行・部屋の指示・監査ログ | `DATA_DIR/ai/`（`chat/`・`sessions/`・`instructions/`）・`DATA_DIR/audit/` | 同左（ローカル）。`AI_AUDIT_STDOUT=1` で監査ログを標準出力にも書く |
+| 管理者の AI への指示・定型の依頼 | `AI_INSTRUCTIONS_FILE`・`AI_PRESETS_FILE` のファイル（イメージに入れるか、ボリュームでマウント） | 同左。Fargate ではイメージに入れるか、`AI_INSTRUCTIONS` に直接書く |
 | 共有リンクの鍵（`ROOM_SECRET` 未設定時） | `DATA_DIR/.room-secret` | 同左。**Fargate では `ROOM_SECRET` を必ず設定**（消えると全部屋のリンクが無効になる） |
 
 `STORAGE=s3` の設定：
@@ -90,7 +91,7 @@ Fargate のディスクはタスクを作り直すと消える。
 
 | 置き場所 | 消えるもの | 備考 |
 |---|---|---|
-| タスクのディスクのまま（今のひな形） | 配備・再起動のたびに、op ログ（最後の保存より後の編集。S3 なら最大数秒分）、AI のチャット、`DATA_DIR` の監査ログ | 図と版の履歴は S3 に残る。監査ログは `AI_AUDIT_STDOUT=1` で CloudWatch Logs に残る |
+| タスクのディスクのまま（今のひな形） | 配備・再起動のたびに、op ログ（最後の保存より後の編集。S3 なら最大数秒分）、AI のチャット・進行・部屋の AI への指示、`DATA_DIR` の監査ログ | 図と版の履歴は S3 に残る。監査ログは `AI_AUDIT_STDOUT=1` で CloudWatch Logs に残る |
 | EFS をマウント | なし | コードの変更なしで Docker と同じ動きになる。EFS の費用と設定が増える |
 
 ### 確かめること（最初の配備で）

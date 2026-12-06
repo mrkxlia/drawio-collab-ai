@@ -34,7 +34,9 @@ export function createMockProvider() {
     async turn({ system, tools, messages, signal, onText }) {
       mockLog.push({ system, tools: tools.map(t => t.name), messages: JSON.parse(JSON.stringify(messages)) });
       if (mockLog.length > 20) mockLog.shift();
-      const m = /\[\[mock:([A-Za-z0-9_-]+)\]\]/.exec(promptOf(messages));
+      // the last [[mock:name]]: the request comes after the recent chat and the session
+      const all = [...promptOf(messages).matchAll(/\[\[mock:([A-Za-z0-9_-]+)\]\]/g)];
+      const m = all.length ? all[all.length - 1] : null;
       // no [[mock:name]] in the request: the script named _default (if any)
       const script = scripts.get(m ? m[1] : '_default');
       // the step = number of assistant turns so far

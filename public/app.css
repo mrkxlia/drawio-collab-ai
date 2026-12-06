@@ -70,6 +70,26 @@ iframe { flex: 1; border: 0; width: 100%; min-width: 0; }
 #aiLog .ai-usage { color: var(--muted); font-size: 11px; margin-top: 2px; font-variant-numeric: tabular-nums; }
 #aiLog .ai-usage:empty { display: none; }
 #aiUsage { font-variant-numeric: tabular-nums; }
+.ai-session { border: 1px solid #c4b5fd; border-radius: 8px; padding: 8px; margin: 6px 0; background: var(--panel); font-size: 13px;
+  max-height: 38vh; overflow: auto; flex: none; }
+#aiFacilitate { flex: none; }
+.ai-session[hidden], #aiFacilitate[hidden] { display: none; }
+.ai-session-head { display: flex; gap: 8px; align-items: baseline; }
+.ai-session-head span { overflow-wrap: anywhere; }
+.ai-session[data-finished="1"] .ai-session-actions { display: none; }
+#aiAgenda { margin: 6px 0; padding-left: 0; list-style: none; }
+#aiAgenda li { padding: 2px 0; }
+#aiAgenda li::before { content: '・'; display: inline-block; width: 1.4em; }
+#aiAgenda li[data-status="active"] { font-weight: 600; }
+#aiAgenda li[data-status="active"]::before { content: '▶'; color: #7c3aed; }
+#aiAgenda li[data-status="done"] { color: var(--muted); }
+#aiAgenda li[data-status="done"]::before { content: '✓'; color: var(--ok-fg); }
+#aiOutcome ul { margin: 2px 0 6px; padding-left: 1.2em; }
+#aiOutcome .label { font-weight: 600; font-size: 12px; }
+.ai-session-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.ai-session-actions button { font-size: 12px; }
+#aiFacilitate { margin: 6px 0; font-size: 13px; }
+#aiFacilitate textarea { width: 100%; font: inherit; margin: 4px 0; }
 #aiLog .ai-status[data-kind="ok"] { color: var(--ok-fg); }
 #aiLog .ai-status[data-kind="warn"] { color: var(--bad-fg); }
 #aiLog .ai-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
@@ -113,3 +133,13 @@ dialog h2 { margin-top: 0; font-size: 16px; }
   #history, #ai { position: fixed; inset: 44px 0 0 auto; width: min(340px, 100vw); z-index: 5; }
   #export { display: none; }
 }
+/* the room's instructions and the preset requests (ADR 0024) */
+#aiInstr { flex: none; margin: 6px 0; font-size: 13px; }
+#aiInstr[hidden] { display: none; }
+#aiInstr textarea { width: 100%; font: inherit; margin: 4px 0; box-sizing: border-box; }
+#aiInstr .row { display: flex; gap: 6px; align-items: center; }
+#aiInstr .row .hint { flex: 1; }
+#aiInstrState { color: var(--accent); margin-left: 4px; }
+#aiInstrAdmin { white-space: pre-wrap; max-height: 8em; overflow: auto; }
+#aiForm .ai-presets { margin: 0 0 6px; }
+#aiForm .ai-presets select { flex: 1; min-width: 0; }

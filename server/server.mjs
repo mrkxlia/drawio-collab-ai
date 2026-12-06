@@ -290,7 +290,8 @@ async function api(req, res, p, url) {
     const role = access.role(mai[1], url.searchParams);
     if (!role) return json(res, 403, { error: 'forbidden' });
     // anyone in the room may read the chat
-    if (mai[2] === 'chat' && req.method === 'GET') return json(res, 200, { entries: await ai.chat(mai[1]) });
+    if (mai[2] === 'chat' && req.method === 'GET') return json(res, 200, { entries: await ai.chat(mai[1]), session: await ai.session(mai[1]),
+      instructions: await ai.instructions(mai[1]) });
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' });
     if (!sameOrigin(req)) return json(res, 403, { error: 'forbidden' });
     // viewers (view links) cannot use the AI
@@ -301,6 +302,8 @@ async function api(req, res, p, url) {
     if (!mai[2]) return ai.run(req, res, { room: mai[1], user: id, body });
     if (mai[2] === 'official') return ai.officialRun(req, res, { room: mai[1], user: id, body });
     if (mai[2] === 'estimate') return ai.estimate(req, res, { room: mai[1], user: id, body });
+    if (mai[2] === 'session') return ai.sessionAction(req, res, { room: mai[1], user: id, body });
+    if (mai[2] === 'instructions') return ai.setInstructions(req, res, { room: mai[1], user: id, body });
     return ai.report(req, res, { room: mai[1], runId: mai[2], user: id, body });
   }
 
@@ -343,8 +346,19 @@ function reject(socket, status, text) {
   socket.destroy();
 }
 
-server.on('upgrade', async (req, socket, head) => {
-  const url = new URL(req.url, 'http://x');
+server.on('upgrade', (req, socket, head) => {
+  // A broken request (bad URL, a socket reset during the handshake) must never
+  // take the process down: this runs before any authentication.
+  socket.on('error', () => {});
+  upgrade(req, socket, head).catch(e => {
+    log('upgrade failed', e.message);
+    if (!socket.destroyed) reject(socket, 400, 'Bad Request');
+  });
+});
+
+async function upgrade(req, socket, head) {
+  let url;
+  try { url = new URL(req.url, 'http://x'); } catch { return reject(socket, 400, 'Bad Request'); }
   if (url.pathname !== '/rt' || Date.now() < refuseUntil) return reject(socket, 503, 'Service Unavailable');
   if (!originAllowed(req)) {
     log('reject /rt origin=' + (req.headers.origin || '-'));
@@ -357,10 +371,17 @@ server.on('upgrade', async (req, socket, head) => {
   // ACCESS_MODE=link: the key in the URL decides the role (edit / view).
   const role = access.role(roomId, url.searchParams);
   if (!role) return reject(socket, 403, 'Forbidden');
-  wss.handleUpgrade(req, socket, head, ws => onConnection(ws, roomId, id, url, role));
-});
+  if (socket.destroyed) return;
+  wss.handleUpgrade(req, socket, head, ws => onConnection(ws, roomId, id, url, role).catch(e => {
+    log('connection failed', roomId, e.message);
+    try { ws.close(1011, 'server error'); } catch {}
+  }));
+}
 
 async function onConnection(ws, roomId, id, url, role) {
+  // Oversized or malformed frames make the ws library emit 'error' (and close
+  // the socket with 1009 / 1002); without a listener that would crash the server.
+  ws.on('error', e => log('ws error', roomId, e.code || e.message));
   // A tab still running another draw.io build or client protocol must reload.
   const dv = url.searchParams.get('dv');
   const pv = Number(url.searchParams.get('pv'));
@@ -376,7 +397,15 @@ async function onConnection(ws, roomId, id, url, role) {
   let handle = null;
   ws.on('message', data => (handle ? handle(data) : early.push(data)));
   const room = getRoom(roomId);
-  await room.ready;
+  try {
+    await room.ready;
+  } catch {
+    // Storage could not be read: refuse (the client retries) and forget the
+    // room so that the next connection loads it again.
+    if (rooms.get(roomId) === room) rooms.delete(roomId);
+    ws.close(1013, 'room unavailable');
+    return;
+  }
   if (ws.readyState !== 1) return; // closed while loading
   if (room.clients.size >= MAX_CLIENTS) {
     ws.close(1013, 'room full');
