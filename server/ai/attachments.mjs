@@ -63,7 +63,9 @@ export function checkAttachmentList(list) {
 
 // -> { blocks: [content blocks], meta: [{ name, kind, bytes, sha256, ... }] }
 // Throws AttachmentError for files that cannot be used.
-export function readAttachments(list, { pdf = true, image = true } = {}) {
+// office: an Office-to-PDF converter is there (old formats are then read too,
+// and Office files are also marked for conversion: _office blocks, office.mjs)
+export function readAttachments(list, { pdf = true, image = true, office = false } = {}) {
   const blocks = [], meta = [];
   let textBudget = LIMITS.totalTextChars;
   (list || []).forEach((a, i) => {
@@ -98,8 +100,14 @@ export function readAttachments(list, { pdf = true, image = true } = {}) {
         blocks.push({ type: 'image', source: { type: 'base64', media_type: IMAGE_TYPES[img.kind], data: img.data } });
       }
       meta.push({ name, kind: doc.kind, bytes: buf.length, sha256, chars: text.length, images: doc.images.length });
+      // also to PDF, to look at slides and pages as images (the text is above)
+      if (office) blocks.push({ type: 'office', _office: { index: i + 1, name, ext: doc.kind, data: a.data, structured: true } });
     } else if (kind === 'ole') {
-      throw new AttachmentError('old_office', name);
+      const ext = (/\.(doc|xls|ppt)$/i.exec(name) || [])[1];
+      if (!office || !ext) throw new AttachmentError('old_office', name);
+      // an old format: only through the converter (text and images of its PDF)
+      blocks.push({ type: 'office', _office: { index: i + 1, name, ext: ext.toLowerCase(), data: a.data, structured: false } });
+      meta.push({ name, kind: ext.toLowerCase(), bytes: buf.length, sha256 });
     } else if (!kind && TEXT_EXT.test(name)) {
       let s;
       try { s = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { throw new AttachmentError('unsupported_type', name); }

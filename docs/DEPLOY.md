@@ -40,13 +40,15 @@
 docker compose up -d --build        # docker-compose.yml。./data をボリュームに
 ```
 
+- `office-converter`（Gotenberg 9.9.3、LibreOffice）も一緒に起動する。Office を PDF に変換して、AI がスライド・ページを画像でも見られるようにするため（docs/DOC-INGEST.md）。ポートは外に出さない。Chromium と webhook の機能は止めてある（URL を取りに行く・結果を外に送る機能を使わない）。イメージは約 2.2GB。不要なら compose からこのサービスと `AI_OFFICE_CONVERTER_URL` を消す（Office は文字だけで読む）
+
 - `./data`（`DATA_DIR`）をホストのディスクに置く。ホストのバックアップ（EBS のスナップショットなど）で図・版・ログを守る
 - S3 に保存するなら、`docker-compose.yml` の `environment` に `STORAGE: s3`・`S3_BUCKET`・`AWS_REGION` を足し、ホストの IAM ロール（EC2 のインスタンスプロファイル）に S3 の権限を付ける
 - 前段に ALB（HTTPS、Cognito の認証）を置く場合は ECS と同じ（下の「ALB」）
 
 ## ECS Fargate
 
-ひな形：`deploy/ecs/task-definition.json`（タスク定義）、`deploy/ecs/task-role-policy.json`（タスクロールの権限）。`<ACCOUNT_ID>` などを置き換えて使う。
+ひな形：`deploy/ecs/task-definition.json`（タスク定義）、`deploy/ecs/task-role-policy.json`（タスクロールの権限）。`<ACCOUNT_ID>` などを置き換えて使う。タスク定義には、Office の変換コンテナ（Gotenberg）を同じタスクのサイドカーとして入れてある（アプリからは `http://127.0.0.1:3000`、`essential: false` なので落ちてもアプリは動き続ける）。そのぶんタスクは 2 vCPU・4GB にしてある（変換コンテナを使わないなら外して 1 vCPU・2GB に）。
 
 ### 1. イメージ
 

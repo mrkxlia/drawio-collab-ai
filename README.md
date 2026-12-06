@@ -44,6 +44,7 @@ npm start                     # http://localhost:8080
 - **資料の添付**：「📎 資料」ボタン、AI 欄へのドラッグ＆ドロップ、依頼欄への画像の貼り付け（Ctrl+V）で、資料を 5 個・合計 20MB まで添付できます。依頼文が空なら「添付した資料をもとに図を作って」として送ります
   - 画像（PNG・JPEG・GIF・WebP。ほかの形式や大きい画像は、ブラウザで長辺 2,576px 以内・3.5MB 以内に縮めて送ります）はそのまま AI に渡します
   - **PDF** は既定で、全ページの文字（ページ番号つき）を渡し、図・画面写真・配置が大事なページは AI が画像で見に行きます（`view_pages`。1 依頼 12 ページまで）。文字のない PDF（スキャン）は最初のページを画像で渡します。PDF を添付すると「PDF の読み方」を選べ、「画像でも読む」なら Claude には PDF をそのまま（高いが図も正確）、ほかのモデルには最初の 20 ページの画像も渡します。画像を読めるモデルなら Claude 以外（GPT・Gemini など）でも PDF を使えます。51 ページのスライドで、そのままなら約 0.90 ドル、既定の読み方なら約 0.34 ドルでした（docs/DOC-INGEST.md）
+  - **Office**（Word・PowerPoint・Excel）は、文字（PowerPoint は図形の位置とつながりも）に加えて、変換コンテナ（Gotenberg。`AI_OFFICE_CONVERTER_URL`）があれば PDF に変換し、AI がスライド・ページを画像でも見られます。古い形式（.doc / .xls / .ppt）も読めます。変換コンテナがないか止まっているときは、Office は文字だけで読みます（古い形式は断る）
   - 文章の資料（手順・概念・関係・予定・比較）も、合う形の図（フローチャート・関係図・ツリー・タイムライン・表）にします
   - Word・PowerPoint・Excel（.docx / .pptx / .xlsx）はサーバーで読み取ります。Word は本文と表、Excel はシートごとの行、PowerPoint は**スライド上の図形の位置・文字・矢印のつながり**を文字にして渡し、中に貼られた画像（8 枚まで）も渡します。古い形式（.doc / .xls / .ppt）とパスワード付きのファイルは読めません
   - テキスト（.txt / .md / .csv / .json / .yaml / .tf など）はそのまま渡します
@@ -69,6 +70,7 @@ npm start                     # http://localhost:8080
 | `AI_THINKING` / `AI_EAGER_TOOLS` | on / 1 | `off` / `0` で、Claude の thinking・ツール引数のストリーミングを送らない（それらを受け付けない中継向け）。中継の前では `AI_FALLBACKS=0` も |
 | `AI_TOOL_SCHEMA` | `gemini` なら `simple` | `simple` でツール定義から自由形式の対応表（`additionalProperties`）を外す（Gemini など JSON Schema の一部しか受けないモデル向け。LiteLLM 越しの Gemini にも） |
 | `AI_DOC_READING` | `auto` | PDF の読み方の既定：`auto`（全ページの文字＋AI が必要なページを画像で見る）／`images`（Claude は PDF をそのまま、ほかは文字＋最初の 20 ページの画像）／`native`（Claude には常にそのまま）。docs/DOC-INGEST.md |
+| `AI_OFFICE_CONVERTER_URL` | ― | Office → PDF の変換コンテナ（Gotenberg）の URL。`docker-compose.yml` では `http://office-converter:3000`。設定すると Office のスライド・ページを AI が画像でも見られ、古い形式も読める |
 | `AI_TIMEOUT_SEC` | 600 | 1 回のモデル呼び出しの上限（秒）。超えたら止めて「時間内に応答しませんでした」と出す |
 | `AI_CACHE` | Claude と Nova は 1 | `bedrock-converse` でキャッシュの目印を付けるか（付けると断るモデルがある） |
 | `AI_ATTACHMENTS` | 接続先が読めるもの全部 | 添付を絞る：`image,pdf`／`image`／`none`（画像を読めないモデルなど） |
@@ -164,6 +166,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | `scripts/fetch-drawio.mjs` / `upgrade-drawio.mjs` / `check-updates.mjs` / `drawio-version.mjs` | draw.io の取得／版の移行（取得→カタログ→テスト→残すか戻す）／更新と脆弱性の確認／版の読み取りと比較。手順は [docs/UPGRADE.md](docs/UPGRADE.md) |
 | `tests/e2e/*.spec.mjs` | 複数人 E2E テスト |
 | `server/ai/official.mjs` | draw.io 本体の AI パネルの中継：設定（PreConfig.js の後ろに付ける）、受け付けるシステムプロンプト、出力の検査 |
+| `server/ai/office.mjs` | Office → PDF の変換コンテナ（Gotenberg）とのやり取り |
 | `server/ai/documents.mjs` / `pdf.mjs` | PDF の読み方（全ページの文字、スキャンの判定、`view_pages` の道具）／PDF.js での文字の抽出とページの画像化 |
 | `server/ai/pricing.mjs` / `converse.mjs` | 料金の見積もり（Claude の単価の表と `AI_PRICE`）／Bedrock の Converse API（Claude 以外のモデル） |
 | `deploy/ecs/` | ECS Fargate のタスク定義とタスクロールの権限のひな形（docs/DEPLOY.md） |

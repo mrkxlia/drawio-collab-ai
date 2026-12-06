@@ -11,6 +11,28 @@
 import { pdfText, pdfPageImages, pdfSupport, PDF_LIMITS } from './pdf.mjs';
 import { AttachmentError } from './attachments.mjs';
 
+// Office blocks (readAttachments with office: true) -> PDF blocks through the
+// converter. An Office file whose text was read already gets its pages as
+// images on request only; an old format gets the PDF's text too. When the
+// converter fails: the text read already stays (new formats), or the file is refused.
+export async function convertOffice(blocks, converter, { canReadPdf = true } = {}) {
+  const out = [];
+  for (const b of blocks) {
+    if (b.type !== 'office') { out.push(b); continue; }
+    const { index, name, ext, data, structured } = b._office;
+    let pdf = null;
+    if (converter) { try { pdf = await converter.toPdf(Buffer.from(data, 'base64'), ext); } catch { pdf = null; } }
+    if (!pdf) {
+      if (!structured) throw new AttachmentError('office_convert_failed', name);
+      continue;
+    }
+    if (!structured) out.push({ type: 'text', text: `<attachment index="${index}" name="${attr(name)}" type="${ext} (converted to PDF)"></attachment>` });
+    out.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pdf.toString('base64') }, title: name,
+      _pdf: { index, name, native: canReadPdf, skipText: structured } });
+  }
+  return out;
+}
+
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const attr = s => esc(s).replace(/"/g, '&quot;');
 const IMAGES_FIRST_PAGES = 20;     // "images" reading for models that cannot read a PDF
@@ -28,6 +50,13 @@ export async function preparePdfs(blocks, { reading = 'auto', canReadPdf = true,
     const { index, name } = b._pdf;
     const native = canReadPdf && b._pdf.native !== false;
     const bytes = Buffer.from(b.source.data, 'base64');
+    if (native && reading === 'images' && b._pdf.skipText) {
+      // an Office file read "with images" by Claude: its PDF as it is, after its text
+      const { _pdf, ...doc } = b;
+      out.push(doc);
+      meta.push({ index, reading: 'text+native' });
+      continue;
+    }
     if (native && (reading === 'images' || !support.text)) {
       // as it is: Claude reads the text and an image of every page
       const { _pdf, ...doc } = b;
@@ -46,10 +75,12 @@ export async function preparePdfs(blocks, { reading = 'auto', canReadPdf = true,
       const n = Math.min(text.total, scanned ? PDF_LIMITS.scannedPages : IMAGES_FIRST_PAGES);
       first = await pdfPageImages(bytes, Array.from({ length: n }, (_, i) => i + 1)).catch(() => []);
     }
-    if (scanned && !first.length) throw new AttachmentError(canSeeImages ? 'pdf_no_text' : 'image_unsupported', name);
+    if (scanned && !first.length && !b._pdf.skipText) throw new AttachmentError(canSeeImages ? 'pdf_no_text' : 'image_unsupported', name);
     const head = `<attachment_pages of="${index}" name="${attr(name)}" pages="${text.total}" reading="${scanned ? 'images (no text layer)' : first.length ? 'text and images of the first pages' : 'text'}">`;
     let body = '';
-    if (!scanned) {
+    if (b._pdf.skipText) {
+      body = '[The text of this file is in its attachment above; these are its pages (slides) as a PDF.]';
+    } else if (!scanned) {
       body = text.pages.map((p, i) => `--- page ${i + 1} ---\n${esc(p)}`).join('\n');
       if (text.total > text.pages.length) body += `\n[pages ${text.pages.length + 1}-${text.total} not read]`;
     }
@@ -62,7 +93,7 @@ export async function preparePdfs(blocks, { reading = 'auto', canReadPdf = true,
       out.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: im.data } });
     }
     if (support.images) docs.push({ index, name, bytes, pages: text.total });
-    meta.push({ index, reading: scanned ? 'scanned' : first.length ? 'text+images' : 'text', pages: text.total, images: first.length });
+    meta.push({ index, reading: b._pdf.skipText ? 'text+pages' : scanned ? 'scanned' : first.length ? 'text+images' : 'text', pages: text.total, images: first.length });
   }
   return { blocks: out, docs, meta };
 }

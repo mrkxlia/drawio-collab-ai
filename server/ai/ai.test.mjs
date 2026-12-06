@@ -721,3 +721,44 @@ test('a model call that does not answer stops after AI_TIMEOUT_SEC', async () =>
   assert.equal(c.classify(e2).code, 'timeout');
 });
 
+
+// ---------- Office files through the converter (office.mjs) ----------
+import { convertOffice } from './documents.mjs';
+import { officeConverter } from './office.mjs';
+
+test('Office files: text as before, plus pages as images through the converter; old formats; converter down', async () => {
+  const sent = [];
+  const okFetch = async (url, init) => { sent.push({ url, name: init.body.get('files').name }); return new Response(readFileSync(new URL('arch.pdf', FIX))); };
+  const conv = officeConverter({ AI_OFFICE_CONVERTER_URL: 'http://converter:3000/' });
+  const converter = { toPdf: (b, ext) => conv.toPdf(b, ext, { fetchImpl: okFetch }) };
+  // pptx: its own text (positions, connectors), then its slides as a PDF to look at
+  const att = readAttachments([fixture('arch.pptx')], { office: true });
+  const blocks = await convertOffice(att.blocks, converter);
+  assert.equal(sent[0].url, 'http://converter:3000/forms/libreoffice/convert');
+  assert.equal(sent[0].name, 'document.pptx'); // not the person's file name
+  const r = await preparePdfs(blocks, { reading: 'auto' });
+  const t = r.blocks.filter(b => b.type === 'text').map(b => b.text).join('\n');
+  assert.match(t, /\[shape id=\d+ rect x=440 y=150 w=120 h=60\] Web-1/);
+  assert.match(t, /<attachment_pages of="1" name="arch.pptx" pages="2"[^>]*>\n\[The text of this file is in its attachment above/);
+  assert.doesNotMatch(t, /--- page 1 ---/);
+  assert.deepEqual(r.docs.map(d => d.index), [1]);
+  assert.equal(r.meta[0].reading, 'text+pages');
+  // "images" with Claude: the PDF as it is after the text
+  const rn = await preparePdfs(await convertOffice(readAttachments([fixture('arch.pptx')], { office: true }).blocks, converter), { reading: 'images', canReadPdf: true });
+  assert.ok(rn.blocks.some(b => b.type === 'document'));
+  // an old format: refused without the converter, read through it
+  const ppt = fixture('arch.ppt');
+  failsWith([ppt], 'old_office');
+  const old = await preparePdfs(await convertOffice(readAttachments([ppt], { office: true }).blocks, converter), { reading: 'auto' });
+  const ot = old.blocks.map(b => b.text || '').join('\n');
+  assert.match(ot, /type="ppt \(converted to PDF\)"/);
+  assert.match(ot, /--- page 1 ---[\s\S]*Web-1/);
+  // the converter is down: the pptx keeps its text, the old format is refused
+  const down = { toPdf: () => Promise.reject(new Error('down')) };
+  const kept = await convertOffice(readAttachments([fixture('arch.pptx')], { office: true }).blocks, down);
+  assert.ok(kept.every(b => b.type !== 'document' && b.type !== 'office'));
+  await assert.rejects(convertOffice(readAttachments([ppt], { office: true }).blocks, down), e => e.code === 'office_convert_failed');
+  // no converter configured
+  assert.equal(officeConverter({}), null);
+  await assert.rejects(conv.toPdf(Buffer.from('x'), 'exe', { fetchImpl: okFetch }), /not an office file/);
+});

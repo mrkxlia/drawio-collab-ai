@@ -15,7 +15,8 @@ import { searchShapes, shapeCount } from './shapes.mjs';
 import { SYSTEM_PROMPT } from './prompt.mjs';
 import { checkAttachmentList, readAttachments, AttachmentError, LIMITS } from './attachments.mjs';
 import { priceFor, costOf } from './pricing.mjs';
-import { preparePdfs, viewPages, VIEW_PAGES_TOOL } from './documents.mjs';
+import { preparePdfs, viewPages, VIEW_PAGES_TOOL, convertOffice } from './documents.mjs';
+import { officeConverter } from './office.mjs';
 import { pdfSupport } from './pdf.mjs';
 import { officialConfigScript, readOfficialRequest, checkOfficialAnswer } from './official.mjs';
 
@@ -57,6 +58,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   const price = provider ? priceFor(provider.model, env) : { price: null, source: null };
   // PDFs: as they are (Claude) or turned into page text and images here (any model)
   const pdfLib = await pdfSupport();
+  // Office files also to PDF (slides and pages as images; old formats readable)
+  const converter = pdfLib.text ? officeConverter(env) : null;
   // (AI_ATTACHMENTS without "pdf" turns PDFs off either way)
   const pdfOff = env.AI_ATTACHMENTS != null && !String(env.AI_ATTACHMENTS).split(',').map(x => x.trim().toLowerCase()).includes('pdf');
   const canTakePdf = !!provider && !pdfOff && (provider.accepts?.pdf !== false || pdfLib.text);
@@ -161,7 +164,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   async function readFiles(res, body) {
     try {
       const attached = readAttachments(body.attachments, { pdf: !provider.accepts || provider.accepts.pdf !== false,
-        image: !provider.accepts || provider.accepts.image !== false });
+        image: !provider.accepts || provider.accepts.image !== false, office: !!converter && canTakePdf });
+      attached.blocks = await convertOffice(attached.blocks, converter, { canReadPdf: !provider.accepts || provider.accepts.pdf !== false });
       if (!canTakePdf) {
         const i = attached.meta.findIndex(m => m.kind === 'pdf');
         if (i >= 0) throw new AttachmentError('pdf_unsupported', attached.meta[i].name);
@@ -465,6 +469,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       // what the browser may attach (checked again here)
       files: provider ? { max: LIMITS.files, totalBytes: LIMITS.totalBytes, imageBytes: LIMITS.imageBytes,
         pdf: canTakePdf,
+        // Office through the converter: old formats (.doc .xls .ppt) too
+        office: !!converter && canTakePdf,
         image: !provider.accepts || provider.accepts.image !== false } : null }),
     chat: async room => (await chatOf(room)).slice(-100),
     run, report, onLeave, officialRun, estimate,

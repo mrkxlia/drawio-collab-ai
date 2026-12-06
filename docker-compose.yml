@@ -8,15 +8,30 @@ services:
     volumes:
       - ./data:/data
     restart: unless-stopped
+    # Office ファイルを PDF に変換して、AI がスライド・ページを画像でも見られるようにする（古い .doc/.xls/.ppt も読める）。
+    # 変換コンテナを使わないなら、この行と下の office-converter を消す（Office は文字だけで読む）
+    environment:
+      AI_OFFICE_CONVERTER_URL: http://office-converter:3000
+    depends_on:
+      - office-converter
     # STORAGE=graph と GRAPH_* を設定すると SharePoint に保存（未検証）
     # TRUST_ALB_HEADERS=1 / AWS_REGION / ALB_ARN で ALB+Cognito の認証結果を使用
     # ACCESS_MODE=link で共有リンク（編集用／閲覧用）を持つ人だけが開ける。ROOM_SECRET は未設定なら /data/.room-secret に生成
     # /data には図・op ログ・版の履歴・AI チャット・監査ログが入るので永続ボリュームにすること
     # AI: ANTHROPIC_API_KEY を設定すると有効（既定 claude-sonnet-5-5）。AI_PROVIDER=bedrock（AWS_REGION、推論プロファイル ID なら AI_MODEL=jp.anthropic.claude-sonnet-4-6 など）/ openai（AI_BASE_URL, AI_MODEL）にも切替可
     # 図と版の履歴を S3 に置くなら STORAGE: s3 と S3_BUCKET / S3_PREFIX / AWS_REGION（ホストの IAM ロールに S3 の権限）。docs/DEPLOY.md
-    # environment:
+    # 上の environment に足す例:
     #   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
     #   STORAGE: s3
     #   S3_BUCKET: my-bucket
     #   S3_PREFIX: drawio/
     #   AWS_REGION: ap-northeast-1
+
+  # Office -> PDF（LibreOffice。外から来た Office ファイルの解析をアプリと別のコンテナに閉じ込める）。
+  # ポートは外に出さない（同じ compose のネットワークの中だけ）。イメージは約 2.2GB
+  office-converter:
+    image: gotenberg/gotenberg:9.9.3
+    restart: unless-stopped
+    # LibreOffice の変換だけを使う：Chromium（URL を取りに行ける）と webhook（結果を任意の URL に送る）は止める
+    command: ["gotenberg", "--chromium-disable-routes=true", "--chromium-auto-start=false", "--webhook-disable=true", "--api-timeout=60s"]
+

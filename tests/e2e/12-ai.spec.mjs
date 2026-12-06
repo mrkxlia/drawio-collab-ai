@@ -293,7 +293,7 @@ test('one run per room, stop, viewers, other origins; the API key never reaches 
 
   const cfg = await (await request.get(`${BASE}/api/config`)).json();
   expect(cfg.ai).toEqual({ enabled: true, provider: 'mock', model: 'mock', priced: true, jpyPerUsd: 150, confirmUsd: 0.3,
-    files: { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true, image: true } });
+    files: { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true, office: false, image: true } });
   for (const s of seen) expect(s).not.toContain(SECRET);
   expect(seen.length).toBeGreaterThan(5);
   await closeAll([A, V]);

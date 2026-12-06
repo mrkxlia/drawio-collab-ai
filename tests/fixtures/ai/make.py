@@ -7,6 +7,8 @@
   mkdir -p lo && soffice --headless --convert-to pptx --outdir lo arch.pptx && mv lo/arch.pptx arch-lo.pptx && rmdir lo
   # a PDF with no text layer (like a scan): the PNG of the slide as a PDF
   mkdir -p scan && soffice --headless --convert-to pdf --outdir scan arch.png && mv scan/arch.pdf scan.pdf && rmdir scan
+  # an old-format PowerPoint file (read through the Office converter)
+  mkdir -p old && soffice --headless --convert-to ppt --outdir old arch.pptx && mv old/arch.ppt arch.ppt && rmdir old
 """
 import os, random, struct, zlib
 from pptx import Presentation

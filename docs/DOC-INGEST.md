@@ -105,3 +105,25 @@ AI_PROVIDER=openai  AI_BASE_URL=…  AI_API_VERSION=…  AI_API_KEY_HEADER=api-k
 - [unpdf](https://github.com/unjs/unpdf)、[PDF.js のサーバー側の文字抽出](https://www.nutrient.io/blog/pdfjs-server-side-text-extraction/)
 - [PageIndex（目次から必要な部分を AI が選ぶ）](https://github.com/VectifyAI/PageIndex)
 - claude-api スキル `shared/cost-optimization.md`（大きな資料は道具の後ろに、画像は必要な解像度まで、トークン数で受け付けを判断）
+
+## Office ファイル（2026-12-06 追記）
+
+利用者の確認：「Office ファイルも考慮してる？」→「画像と文字両方理解できるなら大丈夫」。
+
+| | 変換コンテナなし | 変換コンテナあり（`AI_OFFICE_CONVERTER_URL`） |
+|---|---|---|
+| PowerPoint | スライドごとに図形の種類・位置・文字・矢印のつながり、中の画像 | 左に加えて、スライドを画像で見られる（`view_pages`）。「画像でも読む」なら Claude にはスライドの PDF をそのまま、ほかのモデルには最初の 20 枚の画像 |
+| Word・Excel | 段落と表／シートの行、中の画像 | 左に加えて、ページを画像で見られる（体裁・グラフ） |
+| 古い形式（.doc / .xls / .ppt） | 断る | PDF に変換して、文字と画像で読む |
+
+- 変換は Gotenberg（MIT、中身は LibreOffice）を**別のコンテナ**で動かして HTTP で頼む。アプリのイメージに LibreOffice を入れると数百 MB 増え、外から来た Office ファイルの解析がアプリの中で行われるため。Gotenberg の Chromium（URL を取りに行く）と webhook（結果を任意の URL に送る）は止める。送るファイル名は固定（`document.pptx` など）で、利用者のファイル名は送らない
+- 変換に失敗したとき（止まっている・壊れたファイル）：新しい形式は文字だけで続け、古い形式は「変換できませんでした」と断る
+- 実機（Bedrock の Claude Sonnet 4.6、Gotenberg 9.9.3）：
+
+| ファイル | 依頼 | 時間 | 料金 | 結果 |
+|---|---|---|---|---|
+| arch.pptx（構成図 1 枚と要件 1 枚） | スライドを画像でも確認して、見た目に近い構成図を | 67 秒 | 約 $0.21（約 32 円） | 2 枚を画像で見て 18 図形。2 枚目の要件（CloudWatch で監視）も反映 |
+| arch.ppt（同じものの古い形式） | 資料をもとに図を | 49 秒 | 約 $0.16（約 25 円） | 変換した PDF の文字と画像で 15 図形 |
+
+- 変換にかかる時間：最初の 1 回は約 4 秒（LibreOffice の起動）、以後はファイル次第
+

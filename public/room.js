@@ -279,6 +279,7 @@
     image_too_large: '画像が大きすぎます',
     pdf_unsupported: 'この AI（モデル）は PDF を読めません。画像にして添付してください',
     image_unsupported: 'この AI（モデル）は画像を読めません',
+    office_convert_failed: 'Office ファイルを変換できませんでした（変換の仕組みが止まっているか、ファイルが壊れています）',
     pdf_no_text: 'この PDF には文字がなく、画像にもできませんでした（スキャンした PDF は画像にして添付してください）',
     old_office: '古い形式（.doc / .xls / .ppt）は読めません。.docx / .xlsx / .pptx で保存し直してください',
     broken_file: '資料を開けませんでした（壊れているか、パスワード付きの可能性があります）',
@@ -534,7 +535,7 @@
       if (q1) history.push({ name: r.el.querySelector('.ai-ask .who').textContent, text: q1.slice(0, 1000) });
       if (a1) history.push({ name: 'AI', text: a1.slice(0, 1000) });
     }
-    const reading = files.some(f => /\.pdf$/i.test(f.name)) ? $('aiReading').value : undefined;
+    const reading = files.some(f => /\.pdf$/i.test(f.name) || (aiFileLimits.office && /\.(pptx?|docx?|xlsx?)$/i.test(f.name))) ? $('aiReading').value : undefined;
     const body = { prompt, sid: mySid, history: history.slice(-6), ...(reading ? { reading } : {}),
       context: { text: ctx.text, ids: ctx.ids, selection: ctx.selection, pageName: ctx.pageName },
       ...(files.length ? { attachments: files.map(f => ({ name: f.name, data: f.data })) } : {}) };
@@ -665,7 +666,7 @@
       ul.append(li);
     });
     // how PDFs are read: only when one is attached
-    $('aiReadingRow').hidden = !aiFiles.some(f => /\.pdf$/i.test(f.name));
+    $('aiReadingRow').hidden = !aiFiles.some(f => /\.pdf$/i.test(f.name) || (aiFileLimits.office && /\.(pptx?|docx?|xlsx?)$/i.test(f.name)));
   }
   function base64Of(blob) {
     return new Promise((resolve, reject) => {
@@ -722,14 +723,14 @@
         if (aiFiles.length >= aiFileLimits.max) { toast(FILE_ERRORS.too_many_files, [], 'warn'); break; }
         let f;
         try {
-          if (/^(doc|xls|ppt)$/i.test(ext)) throw new Error('old_office');
+          if (/^(doc|xls|ppt)$/i.test(ext) && !aiFileLimits.office) throw new Error('old_office');
           if ((file.type || '').startsWith('image/')) {
             if (aiFileLimits.image === false) throw new Error('image_unsupported');
             f = await prepareImage(new File([file], name, { type: file.type }));
           } else if (/^pdf$/i.test(ext) || file.type === 'application/pdf') {
             if (!aiFileLimits.pdf) throw new Error('pdf_unsupported');
             f = { name, bytes: file.size, data: await base64Of(file) };
-          } else if (/^(docx|pptx|xlsx|txt|md|markdown|csv|tsv|json|xml|ya?ml|tf|hcl|ini|toml|log|drawio|puml|mmd|sql|sh)$/i.test(ext)) {
+          } else if (/^(docx|pptx|xlsx|doc|xls|ppt|txt|md|markdown|csv|tsv|json|xml|ya?ml|tf|hcl|ini|toml|log|drawio|puml|mmd|sql|sh)$/i.test(ext)) {
             f = { name, bytes: file.size, data: await base64Of(file) };
           } else throw new Error('unsupported_type');
         } catch (err) {

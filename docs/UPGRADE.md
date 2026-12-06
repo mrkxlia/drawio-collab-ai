@@ -74,6 +74,10 @@ npm run upgrade-drawio -- --restore          # 途中で止まった実行の後
 
 新しい版は公開から 2 週間ほど待ってから入れると、取り下げや乗っ取られた版を避けやすくなります（脆弱性の修正は除く）。
 
+## 3.5 Office の変換コンテナ（Gotenberg）
+
+`docker-compose.yml` と `deploy/ecs/task-definition.json` で `gotenberg/gotenberg:9.9.3` に固定している（中身は LibreOffice。外から来た Office ファイルを解析するので、脆弱性の修正には追従する）。新しい版は [GitHub の Releases](https://github.com/gotenberg/gotenberg/releases) で確認し、公開から 2 週間ほど待ってから、2 つのファイルの版を書き換えて `npm run test:unit`（変換の契約テスト）と、Office を添付した AI の依頼を 1 回試す。
+
 ## 4. Node.js（Docker イメージ）
 
 Dockerfile は `node:22-alpine` です。イメージを作り直すたびに、22 系の最新（セキュリティ修正を含む）が入ります。系列を上げる（例：24 や 26 の LTS へ）ときは、Dockerfile の `FROM` を変えて `npm test` と Docker の E2E（README「Docker で E2E」）を流します。22 系のサポートは 2027 年 4 月までです。
