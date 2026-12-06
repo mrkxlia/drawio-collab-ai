@@ -344,7 +344,8 @@ test('attachments: images and PDFs go as they are; the kind comes from the bytes
 });
 
 test('attachments: refused files', () => {
-  failsWith([fixture('arch.pdf')], 'pdf_unsupported', { pdf: false });
+  // a model that cannot read a PDF: marked, documents.mjs converts it
+  assert.equal(readAttachments([fixture('arch.pdf')], { pdf: false }).blocks[1]._pdf.native, false);
   failsWith([{ name: 'old.ppt', data: Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0, 0, 0]).toString('base64') }], 'old_office');
   failsWith([{ name: 'x.exe', data: Buffer.from('MZ\x90\x00binary').toString('base64') }], 'unsupported_type');
   failsWith([{ name: 'bad.docx', data: Buffer.concat([Buffer.from([0x50, 0x4b, 3, 4]), Buffer.alloc(64, 7)]).toString('base64') }], 'broken_file');
@@ -379,7 +380,8 @@ test('adapters: attachments in the request (cache breakpoint on the first messag
     const m = srv.requests[0].body.messages;
     assert.equal(m[0].content[0].cache_control, undefined);
     assert.deepEqual(m[0].content[1].cache_control, { type: 'ephemeral' });
-    assert.equal(m[2].content[0].cache_control, undefined);
+    assert.deepEqual(m[2].content[0].cache_control, { type: 'ephemeral' }); // the newest message too
+    assert.equal(m[1].content[0].cache_control, undefined);
     assert.equal(first.content[1].cache_control, undefined); // the caller's messages are not changed
   } finally {
     await srv.close();
@@ -430,7 +432,9 @@ test('Converse adapter: message conversion, streamed tool input, usage, errors',
   assert.equal(msgs[0].content[2].image.format, 'jpeg');
   assert.deepEqual(msgs[0].content.at(-1), { cachePoint: { type: 'default' } });
   assert.deepEqual(msgs[1].content, [{ toolUse: { toolUseId: 't1', name: 'search_shapes', input: { query: 'ec2' } } }]);
-  assert.deepEqual(msgs[2].content, [{ toolResult: { toolUseId: 't1', content: [{ text: 'ERROR: bad' }] } }]);
+  // the newest message ends with a cache point too
+  assert.deepEqual(msgs[2].content, [{ toolResult: { toolUseId: 't1', content: [{ text: 'ERROR: bad' }] } }, { cachePoint: { type: 'default' } }]);
+  assert.equal(msgs[1].content.some(c => c.cachePoint), false);
   assert.equal(toConverse([msgs[2]].map(() => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'e', is_error: true }] })), { toolStatus: true })[0].content[0].toolResult.status, 'error');
 
   const sent = [];
@@ -605,3 +609,115 @@ test('estimate: tokens from the content (PDF pages, images, CJK text) and the ex
   const bedrock = await createClaudeProvider({ AWS_REGION: 'ap-northeast-1', AI_MODEL: 'jp.anthropic.claude-sonnet-4-6' }, { bedrock: true });
   assert.equal(bedrock.countTokens, undefined);
 });
+
+// ---------- PDFs for any model (documents.mjs) and GPT / Gemini (ADR 0021) ----------
+import { preparePdfs, viewPages } from './documents.mjs';
+import { simplifyToolSchemas } from './tools.mjs';
+
+test('PDF reading: page text by default, the PDF as it is for Claude when asked, images for other models and for scans', async () => {
+  const doc = readAttachments([fixture('arch.pdf')]);
+  // auto: page text, and the pages can be looked at
+  const auto = await preparePdfs(doc.blocks, { reading: 'auto', canReadPdf: true });
+  assert.deepEqual(auto.blocks.map(b => b.type), ['text', 'text']);
+  assert.match(auto.blocks[1].text, /^<attachment_pages of="1" name="arch.pdf" pages="2" reading="text">\n--- page 1 ---\n[\s\S]*Web-1[\s\S]*--- page 2 ---\n[\s\S]*冗長化[\s\S]*Call view_pages with attachment 1/);
+  assert.deepEqual(auto.docs.map(d => [d.index, d.pages]), [[1, 2]]);
+  assert.deepEqual(auto.meta, [{ index: 1, reading: 'text', pages: 2, images: 0 }]);
+  // images, Claude: as it is
+  const nat = await preparePdfs(readAttachments([fixture('arch.pdf')]).blocks, { reading: 'images', canReadPdf: true });
+  assert.deepEqual(nat.blocks.map(b => b.type), ['text', 'document']);
+  assert.equal('_pdf' in nat.blocks[1], false);
+  assert.deepEqual(nat.meta, [{ index: 1, reading: 'native' }]);
+  // images, a model that cannot read PDFs: text and page images
+  const img = await preparePdfs(readAttachments([fixture('arch.pdf')], { pdf: false }).blocks, { reading: 'images', canReadPdf: false });
+  assert.deepEqual(img.blocks.map(b => b.type), ['text', 'text', 'text', 'image', 'text', 'image']);
+  assert.equal(img.blocks[3].source.media_type, 'image/jpeg');
+  // a scan (no text): images of its pages, whatever the reading
+  const scan = await preparePdfs(readAttachments([fixture('scan.pdf')]).blocks, { reading: 'auto', canReadPdf: true });
+  assert.match(scan.blocks[1].text, /reading="images \(no text layer\)"/);
+  assert.equal(scan.blocks.filter(b => b.type === 'image').length, 1);
+  assert.equal(scan.meta[0].reading, 'scanned');
+  // a model that reads no images: page text only, no view_pages; a scan cannot be read
+  const textOnly = await preparePdfs(readAttachments([fixture('arch.pdf')]).blocks, { reading: 'images', canReadPdf: false, canSeeImages: false });
+  assert.deepEqual(textOnly.blocks.map(b => b.type), ['text', 'text']);
+  assert.equal(textOnly.docs.length, 0);
+  assert.doesNotMatch(textOnly.blocks[1].text, /view_pages/);
+  await assert.rejects(preparePdfs(readAttachments([fixture('scan.pdf')]).blocks, { canSeeImages: false }), e => e.code === 'image_unsupported');
+});
+
+test('view_pages: page images on request, with limits', async () => {
+  const { docs } = await preparePdfs(readAttachments([fixture('arch.pdf')]).blocks, { reading: 'auto' });
+  const r = await viewPages(docs, { attachment: 1, pages: [2, 2, 9] }, 0);
+  assert.deepEqual(r.pages, [2]);
+  assert.deepEqual(r.content.map(b => b.type), ['text', 'text', 'image']);
+  assert.match((await viewPages(docs, { attachment: 3, pages: [1] }, 0)).error, /No PDF attachment 3/);
+  assert.match((await viewPages(docs, { attachment: 1, pages: [1, 2] }, 11)).error, /1 left/);
+  assert.match((await viewPages(docs, { attachment: 1, pages: [] }, 0)).error, /from 1 to 2/);
+});
+
+test('page images in tool results reach every provider', () => {
+  const img = { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: '/9j/' } };
+  const msgs = [{ role: 'user', content: [{ type: 'text', text: 'x' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'view_pages', input: { attachment: 1, pages: [2] } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: 'Pages 2' }, img] }] }];
+  // OpenAI-style: the tool message has the text, the images follow as a user message
+  const o = oa.toOpenAiMessages('S', msgs);
+  assert.equal(o[3].role, 'tool');
+  assert.match(o[3].content, /Pages 2\n\(1 image\(s\) in the next message\)/);
+  assert.deepEqual(o[4].content[1], { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/' } });
+  // Converse: the image inside the tool result
+  const c = toConverse(msgs);
+  assert.equal(c[2].content[0].toolResult.content[1].image.format, 'jpeg');
+  // models that take no image in a tool result: after the results, in the same message
+  const q = toConverse(msgs, { toolImages: false });
+  assert.equal(q[2].content[0].toolResult.content.length, 1);
+  assert.match(q[2].content[0].toolResult.content[0].text, /1 image\(s\) after the tool results/);
+  assert.equal(q[2].content[2].image.format, 'jpeg');
+});
+
+test('GPT and Gemini presets; simpler tool schemas for Gemini', async () => {
+  const simple = simplifyToolSchemas(TOOLS);
+  const ss = simple.find(t => t.name === 'edit_cells').input_schema.properties.ops.items.properties.style_set;
+  assert.equal(ss.type, 'string');
+  assert.doesNotMatch(JSON.stringify(simple), /additionalProperties/);
+  assert.equal(JSON.stringify(TOOLS).includes('additionalProperties'), true, 'the original is unchanged');
+  // a style_set written as a string is read back
+  const r = checkEditCells({ ops: [{ op: 'update', id: 'c1', style_set: 'fillColor=#dae8fc;strokeWidth=2;' }] }, new Map([['c1', 'v']]), 0);
+  assert.deepEqual(r.ops[0].style_set, { fillColor: '#dae8fc', strokeWidth: '2' });
+  // the presets fill in the address and the quirks
+  const seen = [];
+  const fetchImpl = async (url, init) => { seen.push({ url, body: JSON.parse(init.body), headers: init.headers });
+    return new Response('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { status: 200 }); };
+  const g = createOpenAiProvider({ AI_MODEL: 'gemini-x', AI_API_KEY: 'gk' }, { preset: 'gemini', fetchImpl });
+  await g.turn({ system: 'S', tools: TOOLS, messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(g.name, 'gemini');
+  assert.equal(seen[0].url, 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+  assert.equal(seen[0].headers.authorization, 'Bearer gk');
+  assert.equal(seen[0].body.tools[1].function.parameters.properties.ops.items.properties.style_set.type, 'string');
+  const o = createOpenAiProvider({ AI_MODEL: 'gpt-x', AI_API_KEY: 'ok' }, { preset: 'gpt', fetchImpl });
+  await o.turn({ system: 'S', tools: TOOLS, messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(seen[1].url, 'https://api.openai.com/v1/chat/completions');
+  assert.equal(seen[1].body.max_completion_tokens, 16000);
+  assert.equal(seen[1].body.tools[1].function.parameters.properties.ops.items.properties.style_set.type, 'object');
+  assert.throws(() => createOpenAiProvider({}, { preset: 'gemini' }), /AI_PROVIDER=gemini needs AI_MODEL/);
+});
+
+test('a model call that does not answer stops after AI_TIMEOUT_SEC', async () => {
+  const hang = (url, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+  const o = createOpenAiProvider({ AI_BASE_URL: 'http://x', AI_MODEL: 'm', AI_TIMEOUT_SEC: '0.2' }, { fetchImpl: hang });
+  const t0 = Date.now();
+  const e = await o.turn({ system: 'S', tools: [], messages: [{ role: 'user', content: 'x' }] }).catch(x => x);
+  assert.equal(e.name, 'TimeoutError');
+  assert.ok(Date.now() - t0 < 2000);
+  assert.deepEqual(o.classify(e), { code: 'timeout', retryable: true });
+  // pressing stop is not a timeout
+  const ctrl = new AbortController();
+  const p = o.turn({ system: 'S', tools: [], messages: [{ role: 'user', content: 'x' }], signal: ctrl.signal }).catch(x => x);
+  ctrl.abort();
+  assert.equal(o.classify(await p).code, 'aborted');
+  // Converse
+  const client = { send: (cmd, { abortSignal }) => new Promise((_, reject) => abortSignal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })))) };
+  const c = await createConverseProvider({ AI_MODEL: 'google.gemma-3-27b-it', AI_TIMEOUT_SEC: '0.2' }, { client });
+  const e2 = await c.turn({ system: 'S', tools: [], messages: [{ role: 'user', content: 'x' }] }).catch(x => x);
+  assert.equal(c.classify(e2).code, 'timeout');
+});
+

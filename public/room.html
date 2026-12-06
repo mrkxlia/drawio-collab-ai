@@ -44,6 +44,12 @@
     <form id="aiForm" hidden>
       <p class="hint" id="aiTarget"></p>
       <ul id="aiFiles" class="ai-files" aria-label="添付した資料"></ul>
+      <label id="aiReadingRow" class="ai-reading" hidden>PDF の読み方
+        <select id="aiReading">
+          <option value="auto">文字＋必要なページだけ画像（安い）</option>
+          <option value="images">画像でも読む（図・配置が大事な資料。高い）</option>
+        </select>
+      </label>
       <textarea id="aiInput" rows="3" maxlength="4000"
         placeholder="例: ALB の後ろに EC2 を 2 台、その先に RDS を追加して（資料はドラッグ＆ドロップ・貼り付けでも添付できます）"></textarea>
       <div class="row">

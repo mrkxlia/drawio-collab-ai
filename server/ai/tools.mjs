@@ -210,6 +210,10 @@ export function checkEditCells(input, known, totalSoFar = 0) {
         if (o.shape !== undefined || o.style !== undefined || o.type !== undefined) {
           return err('update changes style keys with style_set / style_unset, not shape / style / type');
         }
+        // models given the simpler schema (Gemini) write "key=value;key=value;"
+        if (typeof o.style_set === 'string') {
+          o.style_set = Object.fromEntries(parseStyle(o.style_set).filter(([, v]) => v !== null));
+        }
         if (o.style_set !== undefined) {
           if (!o.style_set || typeof o.style_set !== 'object' || Array.isArray(o.style_set)) return err('style_set must be an object');
           const entries = Object.entries(o.style_set);
@@ -241,3 +245,22 @@ export function checkEditCells(input, known, totalSoFar = 0) {
   for (const [k, v] of ids) known.set(k, v);
   return { ops: out };
 }
+
+// Tool definitions for models that accept only a subset of JSON Schema
+// (Gemini: no free-form maps, i.e. no additionalProperties): such a map
+// becomes a "key=value;" string, which checkEditCells reads back.
+export function simplifyToolSchemas(tools) {
+  const fix = schema => {
+    if (!schema || typeof schema !== 'object') return schema;
+    if (Array.isArray(schema)) return schema.map(fix);
+    if (schema.type === 'object' && schema.additionalProperties && !schema.properties) {
+      return { type: 'string', description: (schema.description ? schema.description + ' ' : '') +
+        'Write it as "key=value;key=value;", e.g. "fillColor=#dae8fc;strokeWidth=2;".' };
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(schema)) if (k !== 'additionalProperties') out[k] = fix(v);
+    return out;
+  };
+  return tools.map(t => ({ ...t, input_schema: fix(t.input_schema) }));
+}
+

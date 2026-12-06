@@ -79,10 +79,13 @@ export function readAttachments(list, { pdf = true, image = true } = {}) {
       blocks.push({ type: 'image', source: { type: 'base64', media_type: IMAGE_TYPES[kind], data: a.data } });
       meta.push({ name, kind: 'image', bytes: buf.length, sha256 });
     } else if (kind === 'pdf') {
-      if (!pdf) throw new AttachmentError('pdf_unsupported', name);
       if (buf.length > LIMITS.pdfBytes) throw new AttachmentError('too_large', name);
+      // as it is for now; documents.mjs turns it into page text and page
+      // images (any model) unless the PDF goes as it is (Claude, "images" reading).
+      // pdf: false = the model cannot read a PDF as it is (then documents.mjs must convert it)
       blocks.push({ type: 'text', text: label('pdf') + '</attachment>' });
-      blocks.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: a.data }, title: name });
+      blocks.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: a.data }, title: name,
+        _pdf: { index: i + 1, name, native: pdf } });
       meta.push({ name, kind: 'pdf', bytes: buf.length, sha256 });
     } else if (kind === 'zip') {
       const doc = readOffice(buf, name, { images: image });

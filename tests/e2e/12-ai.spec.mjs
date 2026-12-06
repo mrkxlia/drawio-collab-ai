@@ -352,7 +352,7 @@ test('attached documents: Office files are read on the server, images are shrunk
   expect(first[3].text).toBe('<attachment index="2" name="photo.jpg" type="image"></attachment>');
   expect(first[4].source.media_type).toBe('image/jpeg');
   expect(first[5].text).toContain('<diagram page=');
-  expect(first[5].text).toMatch(/Request from alice:\n添付した資料をもとに図を作って$/);
+  expect(first[5].text).toMatch(/Request from alice:\n添付した資料をもとに図を作って\n\n\(Write your answer in the language of this request\.\)$/);
 
   // a file the server cannot open is reported with its name
   await A.page.setInputFiles('#aiFile', [{ name: 'broken.docx', mimeType: 'application/octet-stream',
@@ -391,10 +391,12 @@ test('a large attachment: the cost is estimated and asked before sending; the st
   const room = uniqueRoom('ai-estimate');
   const A = await openUser(browser, room, 'alice');
   await A.page.click('#aiBtn');
-  // looks like a 60-page PDF: about 111k tokens; reading it once and on six round trips is more than $0.3
+  // looks like a 60-page PDF: as it is about 111k tokens; reading it once and on six round trips is more than $0.3
   const pdf = Buffer.from('%PDF-1.4\n' + '1 0 obj << /Type /Page >> endobj\n'.repeat(60));
   await A.page.setInputFiles('#aiFile', [{ name: 'big.pdf', mimeType: 'application/pdf', buffer: pdf }]);
   await expect(A.page.locator('#aiFiles li')).toHaveCount(1);
+  // read "with images": the PDF goes as it is (the default reading sends only its text, which is cheap)
+  await A.page.selectOption('#aiReading', 'images');
   let asked = null;
   A.page.once('dialog', d => { asked = d.message(); d.dismiss(); });
   await A.page.click('#aiSend');
@@ -404,7 +406,7 @@ test('a large attachment: the cost is estimated and asked before sending; the st
   await expect(A.page.locator('#aiFiles li')).toHaveCount(1);
   // the estimate on its own
   const est = await (await request.post(`${BASE}/api/rooms/${room}/ai/estimate?name=x`, { headers: { Origin: BASE },
-    data: { prompt: 'x', context: { text: '', ids: {}, selection: [], pageName: 'p' }, attachments: [{ name: 'big.pdf', data: pdf.toString('base64') }] } })).json();
+    data: { prompt: 'x', reading: 'images', context: { text: '', ids: {}, selection: [], pageName: 'p' }, attachments: [{ name: 'big.pdf', data: pdf.toString('base64') }] } })).json();
   expect(est).toMatchObject({ exact: false, confirmUsd: 0.3 });
   expect(est.tokens).toBeGreaterThan(110_000);
   expect(est.usd.low).toBeLessThan(est.usd.high);
@@ -421,6 +423,47 @@ test('a large attachment: the cost is estimated and asked before sending; the st
   await expect(A.page.locator('#aiLog li.ai-run')).toHaveCount(2);
   await script(request, '_default', []);
   await closeAll([A]);
+});
+
+test('PDFs: page text by default, page images when the model asks (view_pages), the PDF as it is when "images" is chosen', async ({ browser, request }) => {
+  await script(request, 'pdfpages', [
+    { tools: [{ name: 'view_pages', input: { attachment: 1, pages: [1] } }] },
+    { text: '1 ページ目の図を見ました。', delay: 3000 }, // the status shows the pages meanwhile
+  ]);
+  const room = uniqueRoom('ai-pdf');
+  const A = await openUser(browser, room, 'alice');
+  await A.page.click('#aiBtn');
+  await expect(A.page.locator('#aiReadingRow')).toBeHidden();
+  const pdf = { name: 'arch.pdf', mimeType: 'application/pdf', buffer: fs.readFileSync(FIX + 'arch.pdf') };
+  await A.page.setInputFiles('#aiFile', [pdf]);
+  await expect(A.page.locator('#aiReadingRow')).toBeVisible();
+  await A.page.fill('#aiInput', '[[mock:pdfpages]] 描いて');
+  await A.page.click('#aiSend');
+  await expect(lastRun(A).locator('.ai-status')).toContainText('資料のページを画像で見ています（p.1）');
+  await expect(lastRun(A).locator('.ai-answer .text')).toHaveText('1 ページ目の図を見ました。', { timeout: 15_000 });
+  let last = await (await request.get(`${BASE}/__test/ai-last`)).json();
+  const first = last.messages[0].content;
+  expect(first.map(b => b.type)).toEqual(['text', 'text', 'text']);
+  expect(first[1].text).toMatch(/^<attachment_pages of="1" name="arch.pdf" pages="2" reading="text">/);
+  expect(last.tools).toEqual(['search_shapes', 'edit_cells', 'view_pages']);
+  const toolResult = last.messages[2].content[0];
+  expect(toolResult.type).toBe('tool_result');
+  expect(toolResult.content.map(b => b.type)).toEqual(['text', 'text', 'image']);
+
+  // "images": this model reads PDFs as they are (like Claude): the PDF goes as it is
+  // (another room: the recent chat of this one names the first script)
+  await script(request, 'pdfnative', [{ text: 'PDF をそのまま読みました。' }]);
+  const B = await openUser(browser, uniqueRoom('ai-pdf2'), 'bob');
+  await B.page.click('#aiBtn');
+  await B.page.setInputFiles('#aiFile', [pdf]);
+  await B.page.selectOption('#aiReading', 'images');
+  await B.page.fill('#aiInput', '[[mock:pdfnative]] 描いて');
+  await B.page.click('#aiSend');
+  await expect(lastRun(B).locator('.ai-answer .text')).toHaveText('PDF をそのまま読みました。', { timeout: 15_000 });
+  last = await (await request.get(`${BASE}/__test/ai-last`)).json();
+  expect(last.messages[0].content.map(b => b.type)).toEqual(['text', 'document', 'text']);
+  expect(last.tools).toEqual(['search_shapes', 'edit_cells']);
+  await closeAll([A, B]);
 });
 
 test('link mode: view links read the chat but cannot ask, edit links can', async ({ browser, request }) => {

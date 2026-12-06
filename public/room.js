@@ -270,6 +270,7 @@
     upstream: 'AI 側でエラーが起きました。もう一度送ってください',
     bad_request: 'この依頼は処理できませんでした',
     unsupported_input: 'このモデルは添付した資料の種類（画像・PDF）を読めません',
+    timeout: 'AI が時間内に応答しませんでした。もう一度送るか、別のモデルを試してください',
   };
   // why the server refused attached files
   const FILE_ERRORS = {
@@ -278,6 +279,7 @@
     image_too_large: '画像が大きすぎます',
     pdf_unsupported: 'この AI（モデル）は PDF を読めません。画像にして添付してください',
     image_unsupported: 'この AI（モデル）は画像を読めません',
+    pdf_no_text: 'この PDF には文字がなく、画像にもできませんでした（スキャンした PDF は画像にして添付してください）',
     old_office: '古い形式（.doc / .xls / .ppt）は読めません。.docx / .xlsx / .pptx で保存し直してください',
     broken_file: '資料を開けませんでした（壊れているか、パスワード付きの可能性があります）',
     unsupported_type: 'この形式の資料は読めません',
@@ -532,7 +534,8 @@
       if (q1) history.push({ name: r.el.querySelector('.ai-ask .who').textContent, text: q1.slice(0, 1000) });
       if (a1) history.push({ name: 'AI', text: a1.slice(0, 1000) });
     }
-    const body = { prompt, sid: mySid, history: history.slice(-6),
+    const reading = files.some(f => /\.pdf$/i.test(f.name)) ? $('aiReading').value : undefined;
+    const body = { prompt, sid: mySid, history: history.slice(-6), ...(reading ? { reading } : {}),
       context: { text: ctx.text, ids: ctx.ids, selection: ctx.selection, pageName: ctx.pageName },
       ...(files.length ? { attachments: files.map(f => ({ name: f.name, data: f.data })) } : {}) };
     // large requests (attachments, a big diagram): show what it would cost first,
@@ -600,6 +603,7 @@
         } else if (ev === 'tool' && run) {
           const r = aiRuns.get(run);
           if (d.name === 'search_shapes') setStatus(r, `図形を探しています（${d.query}）…`);
+          else if (d.name === 'view_pages') setStatus(r, `資料のページを画像で見ています（${(d.pages || []).map(n => 'p.' + n).join('・')}）…`);
           else if (d.rejected) setStatus(r, `提案を直しています（${d.rejected} 件の問題）…`);
           else setStatus(r, `提案を作っています（${d.ops} 操作）…`);
         } else if (ev === 'proposal') {
@@ -660,6 +664,8 @@
       li.append(el('span', 'name', f.name), el('span', 'size', kb(f.bytes)), x);
       ul.append(li);
     });
+    // how PDFs are read: only when one is attached
+    $('aiReadingRow').hidden = !aiFiles.some(f => /\.pdf$/i.test(f.name));
   }
   function base64Of(blob) {
     return new Promise((resolve, reject) => {

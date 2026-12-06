@@ -44,3 +44,11 @@ export function costOf(usage, price) {
   const usd = ((usage.input || 0) * i + (usage.output || 0) * o + (usage.cacheWrite || 0) * cw + (usage.cacheRead || 0) * cr) / 1e6;
   return Math.round(usd * 1e6) / 1e6;
 }
+
+// One model call may take at most AI_TIMEOUT_SEC (default 600): a model that
+// hangs would otherwise keep the room's AI busy until someone presses stop.
+export function callSignal(signal, env) {
+  const timer = AbortSignal.timeout(Number(env.AI_TIMEOUT_SEC || 600) * 1000);
+  return { signal: signal ? AbortSignal.any([signal, timer]) : timer,
+    timedOut: e => (timer.aborted && !(signal && signal.aborted) ? Object.assign(new Error('the model did not answer in time'), { name: 'TimeoutError', cause: e }) : e) };
+}

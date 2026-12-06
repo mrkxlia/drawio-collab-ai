@@ -5,6 +5,8 @@
   # PDF / PNG / LibreOffice-written pptx from arch.pptx (LibreOffice):
   cd tests/fixtures/ai && soffice --headless --convert-to pdf arch.pptx && soffice --headless --convert-to png arch.pptx
   mkdir -p lo && soffice --headless --convert-to pptx --outdir lo arch.pptx && mv lo/arch.pptx arch-lo.pptx && rmdir lo
+  # a PDF with no text layer (like a scan): the PNG of the slide as a PDF
+  mkdir -p scan && soffice --headless --convert-to pdf --outdir scan arch.png && mv scan/arch.pdf scan.pdf && rmdir scan
 """
 import os, random, struct, zlib
 from pptx import Presentation

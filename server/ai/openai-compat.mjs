@@ -8,6 +8,9 @@
 // Differences handled: tool call arguments arrive as string fragments
 // (OpenAI) or as one object (some Ollama versions).
 
+import { simplifyToolSchemas } from './tools.mjs';
+import { callSignal } from './pricing.mjs';
+
 function toOpenAiMessages(system, messages) {
   const out = [{ role: 'system', content: system }];
   for (const m of messages) {
@@ -22,12 +25,18 @@ function toOpenAiMessages(system, messages) {
       out.push(msg);
     } else {
       // tool results first (they answer the previous assistant message)
+      const toolImages = [];
       for (const b of blocks) {
         if (b.type !== 'tool_result') continue;
-        const content = typeof b.content === 'string' ? b.content
-          : (b.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
-        out.push({ role: 'tool', tool_call_id: b.tool_use_id, content: (b.is_error ? 'ERROR: ' : '') + content });
+        const parts = typeof b.content === 'string' ? [{ type: 'text', text: b.content }] : (b.content || []);
+        const content = parts.filter(c => c.type === 'text').map(c => c.text).join('\n');
+        const imgs = parts.filter(c => c.type === 'image' && c.source && c.source.type === 'base64');
+        out.push({ role: 'tool', tool_call_id: b.tool_use_id,
+          content: (b.is_error ? 'ERROR: ' : '') + content + (imgs.length ? `\n(${imgs.length} image(s) in the next message)` : '') });
+        for (const c of imgs) toolImages.push({ type: 'image_url', image_url: { url: `data:${c.source.media_type};base64,${c.source.data}` } });
       }
+      // a tool message carries text only: the images of view_pages follow as a user message
+      if (toolImages.length) out.push({ role: 'user', content: [{ type: 'text', text: 'The images returned by the tool calls above:' }, ...toolImages] });
       const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('\n\n');
       const images = blocks.filter(b => b.type === 'image' && b.source && b.source.type === 'base64');
       if (images.length) {
@@ -58,11 +67,22 @@ async function* sseData(body) {
   if (buf.startsWith('data:')) yield buf.slice(5).trim();
 }
 
-export function createOpenAiProvider(env, { fetchImpl = fetch } = {}) {
+// Presets (AI_PROVIDER): the same adapter with the service's address and quirks
+//   gpt:    OpenAI's API (https://api.openai.com/v1), max_completion_tokens
+//   gemini: Google's OpenAI-compatible endpoint for Gemini, simpler tool schemas
+export const PRESETS = {
+  gpt: { AI_BASE_URL: 'https://api.openai.com/v1', AI_MAX_TOKENS_PARAM: 'max_completion_tokens' },
+  gemini: { AI_BASE_URL: 'https://generativelanguage.googleapis.com/v1beta/openai', AI_TOOL_SCHEMA: 'simple' },
+};
+
+export function createOpenAiProvider(env, { fetchImpl = fetch, preset = null } = {}) {
+  if (preset) env = { ...PRESETS[preset], ...Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined && v !== '')) };
   const base = (env.AI_BASE_URL || '').replace(/\/+$/, '');
   if (!base) throw new Error('AI_PROVIDER=openai needs AI_BASE_URL (e.g. http://localhost:11434/v1 for Ollama)');
   const model = env.AI_MODEL;
-  if (!model) throw new Error('AI_PROVIDER=openai needs AI_MODEL');
+  if (!model) throw new Error(`AI_PROVIDER=${preset || 'openai'} needs AI_MODEL` + (preset === 'gemini' ? ' (a Gemini model id)' : preset === 'gpt' ? ' (an OpenAI model id)' : ''));
+  // AI_TOOL_SCHEMA=simple: tool definitions without free-form maps (Gemini)
+  const simpleSchemas = env.AI_TOOL_SCHEMA === 'simple';
   const key = env.AI_API_KEY || '';
   // Azure OpenAI accepts "api-key: <key>"; everything else "Authorization: Bearer <key>"
   const keyHeader = (env.AI_API_KEY_HEADER || 'authorization').toLowerCase();
@@ -83,20 +103,23 @@ export function createOpenAiProvider(env, { fetchImpl = fetch } = {}) {
   const streamUsage = env.AI_STREAM_USAGE !== '0';
 
   return {
-    name: 'openai',
+    name: preset || 'openai',
     // images as data URLs (the model must support vision); no PDF input
     accepts: { image: true, pdf: false },
     model,
     async turn({ system, tools, messages, signal, onText }) {
       const headers = { ...extraHeaders, 'content-type': 'application/json' };
       if (key) headers[keyHeader] = keyHeader === 'authorization' ? 'Bearer ' + key : key;
+      const call = callSignal(signal, env);
+      try {
       const res = await fetchImpl(url, {
-        method: 'POST', headers, signal,
+        method: 'POST', headers, signal: call.signal,
         body: JSON.stringify({
           model, stream: true, ...(streamUsage ? { stream_options: { include_usage: true } } : {}), [maxTokensParam]: maxTokens,
           messages: toOpenAiMessages(system, messages),
           ...(tools.length ? {
-            tools: tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.input_schema } })),
+            tools: (simpleSchemas ? simplifyToolSchemas(tools) : tools)
+              .map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.input_schema } })),
             tool_choice: 'auto',
           } : {}),
         }),
@@ -153,8 +176,10 @@ export function createOpenAiProvider(env, { fetchImpl = fetch } = {}) {
       const stop = finish === 'length' ? 'max_tokens' : finish === 'content_filter' ? 'refusal'
         : content.some(b => b.type === 'tool_use') ? 'tool_use' : 'end_turn';
       return { content, stop, stopDetails: null, usage };
+      } catch (e) { throw call.timedOut(e); }
     },
     classify(e) {
+      if (e && e.name === 'TimeoutError') return { code: 'timeout', retryable: true };
       if (e && e.name === 'AbortError') return { code: 'aborted', retryable: false };
       const status = e && typeof e.status === 'number' ? e.status : null;
       if (status === 429) return { code: 'rate_limited', retryable: true };

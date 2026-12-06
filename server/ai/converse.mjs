@@ -7,6 +7,7 @@
 //
 // Credentials: the AWS default chain (IAM role, profile, environment).
 // Uses @aws-sdk/client-bedrock-runtime (installed with @anthropic-ai/bedrock-sdk).
+import { callSignal } from './pricing.mjs';
 
 const IMAGE_FORMATS = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/gif': 'gif', 'image/webp': 'webp' };
 
@@ -15,11 +16,12 @@ const IMAGE_FORMATS = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/gif': '
 const docName = (s, i) => (String(s || '').replace(/[^A-Za-z0-9 ()[\]-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)) || `document-${i + 1}`;
 
 // internal messages -> Converse messages
-export function toConverse(messages, { cache = false, toolStatus = false } = {}) {
+export function toConverse(messages, { cache = false, toolStatus = false, toolImages = true } = {}) {
   let docs = 0;
   const out = messages.map((m, mi) => {
     const blocks = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content;
     const content = [];
+    const looseImages = []; // page images for models that take no image in a tool result
     for (const b of blocks) {
       if (b.type === 'text') { if (b.text) content.push({ text: b.text }); }
       else if (b.type === 'image' && b.source && b.source.type === 'base64') {
@@ -29,17 +31,26 @@ export function toConverse(messages, { cache = false, toolStatus = false } = {})
       } else if (b.type === 'tool_use') {
         content.push({ toolUse: { toolUseId: b.id, name: b.name, input: b.input ?? {} } });
       } else if (b.type === 'tool_result') {
-        const text = typeof b.content === 'string' ? b.content : (b.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n');
-        const r = { toolUseId: b.tool_use_id, content: [{ text: (b.is_error && !toolStatus ? 'ERROR: ' : '') + (text || '(empty)') }] };
+        const parts = typeof b.content === 'string' ? [{ type: 'text', text: b.content }] : (b.content || []);
+        const text = parts.filter(c => c.type === 'text').map(c => c.text).join('\n');
+        // page images of view_pages go into the tool result
+        const images = parts.filter(c => c.type === 'image' && c.source && c.source.type === 'base64')
+          .map(c => ({ image: { format: IMAGE_FORMATS[c.source.media_type] || 'png', source: { bytes: Buffer.from(c.source.data, 'base64') } } }));
+        const r = { toolUseId: b.tool_use_id, content: [{ text: (b.is_error && !toolStatus ? 'ERROR: ' : '') + (text || '(empty)') +
+          (images.length && !toolImages ? `\n(${images.length} image(s) after the tool results)` : '') }, ...(toolImages ? images : [])] };
+        if (!toolImages) looseImages.push(...images);
         // "status" is only accepted by some models (Claude); others get the ERROR: prefix
         if (b.is_error && toolStatus) r.status = 'error';
         content.push({ toolResult: r });
       }
       // thinking / reasoning blocks are not sent back
     }
+    // Claude and Nova take images inside a tool result; other models (Qwen, ...) refuse them there
+    if (looseImages.length) content.push({ text: 'The images returned by the tool calls above:' }, ...looseImages);
     if (!content.length) content.push({ text: '(empty)' });
-    // the first message (attachments, the diagram) is the same on every step: cache it
-    if (mi === 0 && cache) content.push({ cachePoint: { type: 'default' } });
+    // the first message (attachments, the diagram) and the newest one: each
+    // step reads the earlier ones from the cache
+    if ((mi === 0 || mi === messages.length - 1) && cache) content.push({ cachePoint: { type: 'default' } });
     return { role: m.role, content };
   });
   return out;
@@ -72,12 +83,14 @@ export async function createConverseProvider(env, { client: injected } = {}) {
       const input = {
         modelId: model,
         system: [{ text: system }, ...(cache ? [{ cachePoint: { type: 'default' } }] : [])],
-        messages: toConverse(messages, { cache, toolStatus: isClaude }),
+        messages: toConverse(messages, { cache, toolStatus: isClaude, toolImages: isClaude || /amazon\.nova/.test(model) }),
         inferenceConfig: { maxTokens },
         ...(tools.length ? { toolConfig: { tools: tools.map(t => ({ toolSpec: { name: t.name, description: t.description, inputSchema: { json: t.input_schema } } })) } } : {}),
       };
-      const res = injected ? await client.send({ input }, { abortSignal: signal })
-        : await client.send(new Command(input), { abortSignal: signal });
+      const call = callSignal(signal, env);
+      try {
+      const res = injected ? await client.send({ input }, { abortSignal: call.signal })
+        : await client.send(new Command(input), { abortSignal: call.signal });
       const blocks = []; // by contentBlockIndex: { text } | { toolUse: { id, name, json } }
       let stop = null;
       const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -123,9 +136,11 @@ export async function createConverseProvider(env, { client: injected } = {}) {
         : stop === 'max_tokens' ? 'max_tokens'
         : stop === 'content_filtered' || stop === 'guardrail_intervened' ? 'refusal' : 'end_turn';
       return { content, stop: s, stopDetails: stop && s === 'refusal' ? { type: stop } : null, usage };
+      } catch (e) { throw call.timedOut(e); }
     },
     classify(e) {
       const n = (e && e.name) || '';
+      if (n === 'TimeoutError') return { code: 'timeout', retryable: true };
       if (n === 'AbortError') return { code: 'aborted', retryable: false };
       if (/Throttling|TooManyRequests|ServiceQuota/.test(n)) return { code: 'rate_limited', retryable: true };
       if (/AccessDenied|UnrecognizedClient|ExpiredToken|InvalidSignature|CredentialsProvider/.test(n)) return { code: 'auth', retryable: false };

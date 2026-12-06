@@ -81,6 +81,9 @@ iframe { flex: 1; border: 0; width: 100%; min-width: 0; }
 #aiForm .row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
 #aiForm .row .hint { flex: 1; }
 #ai.drop { outline: 3px dashed #7c3aed; outline-offset: -6px; }
+.ai-reading { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); margin: 0 0 6px; }
+.ai-reading[hidden] { display: none; }
+.ai-reading select { font: inherit; max-width: 100%; }
 .ai-files { list-style: none; padding: 0; margin: 0 0 6px; display: flex; flex-wrap: wrap; gap: 4px; }
 .ai-files:empty { display: none; }
 .ai-files li { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 4px 2px 8px;

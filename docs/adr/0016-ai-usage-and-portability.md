@@ -58,3 +58,11 @@
 - 資料と図の読み込みの部分が `AI_CONFIRM_USD`（既定 0.3 ドル）以上なら、確認してから送る（キャンセルなら添付は残る）
 - 実行中は状況の表示に経過秒数を出す（1 回のモデル呼び出しが 30 秒以上かかると、止まったように見えたため）
 
+## 追記（2026-12-06）：GPT・Gemini
+
+利用者の要望「Claude 以外に GPT や Gemini 等他のモデルでもできるようにして」。
+
+- `AI_PROVIDER=gpt`（OpenAI の API）と `AI_PROVIDER=gemini`（Google の OpenAI 互換の窓口）を足した。中身は OpenAI 互換の接続で、接続先と癖（GPT は `max_completion_tokens`、Gemini は簡単なツール定義）を既定で入れたもの
+- PDF はサーバーで「文字＋ページ画像」に変えるので、画像を読めるモデルならどれでも使える（[0021](0021-document-reading.md)）。ページ画像の渡し方・画像を読めないモデル・応答しないモデル（時間制限 `AI_TIMEOUT_SEC`）の違いもサーバーが吸収する
+- 実機：Bedrock の gpt-oss-120b と Qwen3-VL で、PDF からの描き起こしまで動いた。Bedrock の GPT-5.x／6 系はこのアカウントでは使えず、Gemma は応答しなかった。OpenAI の API と Gemini はキーがなく、偽のサーバーでの契約テストまで（docs/DOC-INGEST.md の「他のモデル」）
+

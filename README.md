@@ -42,7 +42,9 @@ npm start                     # http://localhost:8080
 - **部屋の全員に見える**：AI チャットは部屋で共有されます（後から入った人・閲覧者も読めます）。提案が確認待ちの間は、変更・削除される図形が**全員の画面で**橙・赤の破線で囲まれ、適用直後は変わった図形が数秒間緑で囲まれます
 - **同時編集と両立**：提案を待つ間に他の人が編集しても、適用時は「依頼時点の図 → 提案」の差分だけを今の図に重ねます。AI が削除しようとした図形をその間に誰かが編集していたら**削除せずに残し**、スタイルはキー単位でマージし、先に削除された図形への変更は飛ばして、それぞれチャットに表示します
 - **資料の添付**：「📎 資料」ボタン、AI 欄へのドラッグ＆ドロップ、依頼欄への画像の貼り付け（Ctrl+V）で、資料を 5 個・合計 20MB まで添付できます。依頼文が空なら「添付した資料をもとに図を作って」として送ります
-  - 画像（PNG・JPEG・GIF・WebP。ほかの形式や大きい画像は、ブラウザで長辺 2,576px 以内・3.5MB 以内に縮めて送ります）と PDF は、そのまま AI に渡します（PDF は Claude のみ。OpenAI 互換では画像にして添付してください）
+  - 画像（PNG・JPEG・GIF・WebP。ほかの形式や大きい画像は、ブラウザで長辺 2,576px 以内・3.5MB 以内に縮めて送ります）はそのまま AI に渡します
+  - **PDF** は既定で、全ページの文字（ページ番号つき）を渡し、図・画面写真・配置が大事なページは AI が画像で見に行きます（`view_pages`。1 依頼 12 ページまで）。文字のない PDF（スキャン）は最初のページを画像で渡します。PDF を添付すると「PDF の読み方」を選べ、「画像でも読む」なら Claude には PDF をそのまま（高いが図も正確）、ほかのモデルには最初の 20 ページの画像も渡します。画像を読めるモデルなら Claude 以外（GPT・Gemini など）でも PDF を使えます。51 ページのスライドで、そのままなら約 0.90 ドル、既定の読み方なら約 0.34 ドルでした（docs/DOC-INGEST.md）
+  - 文章の資料（手順・概念・関係・予定・比較）も、合う形の図（フローチャート・関係図・ツリー・タイムライン・表）にします
   - Word・PowerPoint・Excel（.docx / .pptx / .xlsx）はサーバーで読み取ります。Word は本文と表、Excel はシートごとの行、PowerPoint は**スライド上の図形の位置・文字・矢印のつながり**を文字にして渡し、中に貼られた画像（8 枚まで）も渡します。古い形式（.doc / .xls / .ppt）とパスワード付きのファイルは読めません
   - テキスト（.txt / .md / .csv / .json / .yaml / .tf など）はそのまま渡します
   - 資料はその 1 回の依頼にだけ使い、サーバーには保存しません。部屋の全員にはファイル名だけが見え、監査ログにはファイル名・種類・大きさ・ハッシュを残します。続けて頼むとき（「もう少し大きく」など）は、資料はもう一度は送られません
@@ -55,7 +57,7 @@ npm start                     # http://localhost:8080
 
 | 変数 | 既定 | 意味 |
 |---|---|---|
-| `AI_PROVIDER` | `ANTHROPIC_API_KEY` があれば `anthropic`、なければ無効 | `anthropic`（Claude API。`AI_BASE_URL` で LiteLLM など Messages API を話す中継にも）／`bedrock`（Amazon Bedrock の Claude）／`bedrock-converse`（Bedrock の Converse API。Nova・gpt-oss・Qwen・Mistral・Kimi・Claude などのモデル）／`foundry`（Microsoft Foundry の Claude）／`openai`（OpenAI 互換：Azure OpenAI・Foundry のモデル・LiteLLM・Ollama・vLLM など）／`off` |
+| `AI_PROVIDER` | `ANTHROPIC_API_KEY` があれば `anthropic`、なければ無効 | `anthropic`（Claude API。`AI_BASE_URL` で LiteLLM など Messages API を話す中継にも）／`bedrock`（Amazon Bedrock の Claude）／`bedrock-converse`（Bedrock の Converse API。GPT・Nova・gpt-oss・Qwen・Mistral・Kimi・Gemma・Claude などのモデル）／`foundry`（Microsoft Foundry の Claude）／`gpt`（OpenAI の API。`AI_API_KEY`・`AI_MODEL`）／`gemini`（Google の Gemini、OpenAI 互換の窓口。`AI_API_KEY`・`AI_MODEL`）／`openai`（OpenAI 互換：Azure OpenAI・Foundry のモデル・LiteLLM・Ollama・vLLM など）／`off` |
 | `ANTHROPIC_API_KEY` | ― | `anthropic` のキー（`ANTHROPIC_AUTH_TOKEN` や `ant auth login` のプロファイルでも可） |
 | `AI_MODEL` | `claude-sonnet-5-5`（bedrock は `anthropic.claude-sonnet-5-5`） | モデル。`openai` では必須 |
 | `AI_EFFORT` | `medium` | 考える深さ（`low`〜`max`。Claude のみ） |
@@ -65,6 +67,9 @@ npm start                     # http://localhost:8080
 | `AI_API_VERSION` / `AI_MAX_TOKENS_PARAM` / `AI_EXTRA_HEADERS` / `AI_STREAM_USAGE` | ― / `max_tokens` / ― / 1 | `openai` の追加設定：旧形式の Azure OpenAI の `?api-version=`／新しい OpenAI のモデルは `max_completion_tokens`／中継に送る追加のヘッダー（JSON。例 `{"x-litellm-tags":"drawio"}`）／`0` で `stream_options` を送らない（受け付けない中継向け。トークン数は出なくなる） |
 | `AI_FOUNDRY_RESOURCE` / `AI_API_KEY` | ― | `foundry` のリソース名（`https://<名前>.services.ai.azure.com/anthropic/`。`AI_BASE_URL` で URL を直接指定も可）とキー |
 | `AI_THINKING` / `AI_EAGER_TOOLS` | on / 1 | `off` / `0` で、Claude の thinking・ツール引数のストリーミングを送らない（それらを受け付けない中継向け）。中継の前では `AI_FALLBACKS=0` も |
+| `AI_TOOL_SCHEMA` | `gemini` なら `simple` | `simple` でツール定義から自由形式の対応表（`additionalProperties`）を外す（Gemini など JSON Schema の一部しか受けないモデル向け。LiteLLM 越しの Gemini にも） |
+| `AI_DOC_READING` | `auto` | PDF の読み方の既定：`auto`（全ページの文字＋AI が必要なページを画像で見る）／`images`（Claude は PDF をそのまま、ほかは文字＋最初の 20 ページの画像）／`native`（Claude には常にそのまま）。docs/DOC-INGEST.md |
+| `AI_TIMEOUT_SEC` | 600 | 1 回のモデル呼び出しの上限（秒）。超えたら止めて「時間内に応答しませんでした」と出す |
 | `AI_CACHE` | Claude と Nova は 1 | `bedrock-converse` でキャッシュの目印を付けるか（付けると断るモデルがある） |
 | `AI_ATTACHMENTS` | 接続先が読めるもの全部 | 添付を絞る：`image,pdf`／`image`／`none`（画像を読めないモデルなど） |
 | `AI_PRICE` | Claude は表から | 料金の単価（USD／100 万トークン）：`入力,出力[,キャッシュ書き込み,キャッシュ読み込み]`。表にないモデル（Nova・gpt-oss など）は、これを設定すると料金が出る |
@@ -159,6 +164,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | `scripts/fetch-drawio.mjs` / `upgrade-drawio.mjs` / `check-updates.mjs` / `drawio-version.mjs` | draw.io の取得／版の移行（取得→カタログ→テスト→残すか戻す）／更新と脆弱性の確認／版の読み取りと比較。手順は [docs/UPGRADE.md](docs/UPGRADE.md) |
 | `tests/e2e/*.spec.mjs` | 複数人 E2E テスト |
 | `server/ai/official.mjs` | draw.io 本体の AI パネルの中継：設定（PreConfig.js の後ろに付ける）、受け付けるシステムプロンプト、出力の検査 |
+| `server/ai/documents.mjs` / `pdf.mjs` | PDF の読み方（全ページの文字、スキャンの判定、`view_pages` の道具）／PDF.js での文字の抽出とページの画像化 |
 | `server/ai/pricing.mjs` / `converse.mjs` | 料金の見積もり（Claude の単価の表と `AI_PRICE`）／Bedrock の Converse API（Claude 以外のモデル） |
 | `deploy/ecs/` | ECS Fargate のタスク定義とタスクロールの権限のひな形（docs/DEPLOY.md） |
 | `server/storage.test.mjs` | 保存先の単体テスト（偽の S3 で図と版の履歴） |
@@ -195,7 +201,7 @@ npm run test:unit                  # AI 部分と版の一致の単体テスト�
 | 09-features | ファイル変数・ページグループの同期（途中参加者にも）／同じ図形の別キーのスタイルを同時変更して両方残る・同じキーは 1 つに収束／スタイルマージ関数／削除で失われた変更の通知と復元（コンテナが消えた子は絶対位置で）／スナップショット保存前のクラッシュから op ログで復元（連番も継続）／版の履歴（名前付き・自動・ダウンロード・復元・Ctrl+Z）／ログイン期限切れの表示と回復／放置タブの休止と再開／他の人への追従（ページ・ズーム・スクロール、自分で操作すると解除）／端末の .drawio を開くと全員の図が置き換わり、開く前の版が残る・draw.io 以外のファイルは拒否・閲覧者にはボタンがない |
 | 11-scale | 8 人（半分は往復それぞれ 150 ms＋揺らぎの遅延プロキシ経由）とボット 30 本（カーソル・表示範囲を送り続け、全 op を受信）が同じ部屋で 20 秒間同時にランダム編集。全員の完全一致、JS エラー・再同期・状態不一致 0、ボットが全 op を受信して切断されないこと、反映遅延（2 人時／8 人時／遅延あり）を計測。`SCALE_USERS` / `SCALE_BOTS` / `SCALE_MS` で規模を変更可。`npm test` には含まれず `npm run test:scale` で単独実行 |
 | 10-access | リンク限定モード：入口から作成→共有ダイアログに 2 種類のリンク／鍵なし・誤った鍵・他の部屋の鍵では開けない（画面・WebSocket・API）／閲覧リンクは `view=0` を付けても、強制的に編集しても反映されない／閲覧者は閲覧リンクしか渡せない／部屋の作成は同一オリジンのみ |
-| 12-ai | 台本で動くモデル（`AI_PROVIDER=mock`）で：提案は適用するまでプレビューだけ（図は 0 個のまま）・プレビューの最大化と縮小、ホイールでの拡大、ダブルクリックで全体表示→適用で 2 人に同じ図・新しい図形が全員の画面で緑枠・版が残る・依頼者の Ctrl+Z 1 回で全員から消える／確認待ちの間、変更・削除される図形が他の人の画面で橙・赤の枠／その間に他の人が別のスタイルキーを変更（両方残る）・削除予定の図形を編集（削除せず残す）・変更予定の図形を削除（飛ばす）→通知／やめる・依頼者の退出で提案と枠が消える／外部画像・スクリプト入りのラベルをサーバーが差し戻し、直した提案のラベルは HTML エスケープされ実行されない／同じ部屋の 2 件目は 409・停止・閲覧者と別オリジンと鍵なしは 403・報告には実行ごとのトークンが要る／**API キーがブラウザの受信したどの通信にも含まれない**／リンク限定モードで閲覧リンクはチャットを読めるが依頼できない／**draw.io 本体の AI パネル**（リンク限定のテスト用サーバーで有効）：ブラウザがキーも認証ヘッダーも送らない・挿入がほかの人に同期される・部屋のチャットに依頼と料金・危険な出力を止める・勝手なシステムプロンプトは 400・閲覧者には出ない・監査ログ／**トークンと料金**：依頼した人とほかの人の両方の画面に、依頼ごとのトークン数と料金（円の目安つき）と部屋の累計が出る／**資料の添付**：ファイル選択で pptx・docx・大きな画像を添付（画像は JPEG に縮小）・外す・古い形式と未対応の形式はブラウザで拒否・空の依頼文で既定の依頼・送った資料は欄から消える・相手にはファイル名だけ見える・モデルに渡る内容（スライドの図形の位置と矢印、pptx 内の画像、写真、図、依頼の順）・壊れた docx はサーバーが名前つきで拒否・画像の貼り付けで添付・監査ログに名前とハッシュ（内容は残らない） |
+| 12-ai | 台本で動くモデル（`AI_PROVIDER=mock`）で：提案は適用するまでプレビューだけ（図は 0 個のまま）・プレビューの最大化と縮小、ホイールでの拡大、ダブルクリックで全体表示→適用で 2 人に同じ図・新しい図形が全員の画面で緑枠・版が残る・依頼者の Ctrl+Z 1 回で全員から消える／確認待ちの間、変更・削除される図形が他の人の画面で橙・赤の枠／その間に他の人が別のスタイルキーを変更（両方残る）・削除予定の図形を編集（削除せず残す）・変更予定の図形を削除（飛ばす）→通知／やめる・依頼者の退出で提案と枠が消える／外部画像・スクリプト入りのラベルをサーバーが差し戻し、直した提案のラベルは HTML エスケープされ実行されない／同じ部屋の 2 件目は 409・停止・閲覧者と別オリジンと鍵なしは 403・報告には実行ごとのトークンが要る／**API キーがブラウザの受信したどの通信にも含まれない**／リンク限定モードで閲覧リンクはチャットを読めるが依頼できない／**PDF の読み方**：PDF を添付すると読み方の選択が出る・既定ではページの文字が渡る・AI が `view_pages` を呼ぶと状況表示が「ページを画像で見ています」になりページ画像が返る・「画像でも読む」では PDF がそのまま渡る／**draw.io 本体の AI パネル**（リンク限定のテスト用サーバーで有効）：ブラウザがキーも認証ヘッダーも送らない・挿入がほかの人に同期される・部屋のチャットに依頼と料金・危険な出力を止める・勝手なシステムプロンプトは 400・閲覧者には出ない・監査ログ／**トークンと料金**：依頼した人とほかの人の両方の画面に、依頼ごとのトークン数と料金（円の目安つき）と部屋の累計が出る／**資料の添付**：ファイル選択で pptx・docx・大きな画像を添付（画像は JPEG に縮小）・外す・古い形式と未対応の形式はブラウザで拒否・空の依頼文で既定の依頼・送った資料は欄から消える・相手にはファイル名だけ見える・モデルに渡る内容（スライドの図形の位置と矢印、pptx 内の画像、写真、図、依頼の順）・壊れた docx はサーバーが名前つきで拒否・画像の貼り付けで添付・監査ログに名前とハッシュ（内容は残らない） |
 
 ### 人数を増やしたとき（11-scale、2026-12-04、4 コア・メモリ 8GB の開発機 1 台で 8 ブラウザ＋サーバー）
 

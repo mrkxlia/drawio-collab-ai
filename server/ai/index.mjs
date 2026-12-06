@@ -15,6 +15,8 @@ import { searchShapes, shapeCount } from './shapes.mjs';
 import { SYSTEM_PROMPT } from './prompt.mjs';
 import { checkAttachmentList, readAttachments, AttachmentError, LIMITS } from './attachments.mjs';
 import { priceFor, costOf } from './pricing.mjs';
+import { preparePdfs, viewPages, VIEW_PAGES_TOOL } from './documents.mjs';
+import { pdfSupport } from './pdf.mjs';
 import { officialConfigScript, readOfficialRequest, checkOfficialAnswer } from './official.mjs';
 
 const MAX_STEPS_DEFAULT = 8;
@@ -32,9 +34,9 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     } else if (kind === 'bedrock-converse') {
       const { createConverseProvider } = await import('./converse.mjs');
       provider = await createConverseProvider(env);
-    } else if (kind === 'openai') {
+    } else if (kind === 'openai' || kind === 'gpt' || kind === 'gemini') {
       const { createOpenAiProvider } = await import('./openai-compat.mjs');
-      provider = createOpenAiProvider(env);
+      provider = createOpenAiProvider(env, { preset: kind === 'openai' ? null : kind });
     } else if (kind === 'mock') {
       if (!testHooks) throw new Error('AI_PROVIDER=mock is only for tests (COLLAB_TEST_HOOKS=1)');
       const { createMockProvider } = await import('./mock.mjs');
@@ -53,6 +55,11 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     provider.accepts = { image: base.image !== false && want.includes('image'), pdf: base.pdf !== false && want.includes('pdf') };
   }
   const price = provider ? priceFor(provider.model, env) : { price: null, source: null };
+  // PDFs: as they are (Claude) or turned into page text and images here (any model)
+  const pdfLib = await pdfSupport();
+  // (AI_ATTACHMENTS without "pdf" turns PDFs off either way)
+  const pdfOff = env.AI_ATTACHMENTS != null && !String(env.AI_ATTACHMENTS).split(',').map(x => x.trim().toLowerCase()).includes('pdf');
+  const canTakePdf = !!provider && !pdfOff && (provider.accepts?.pdf !== false || pdfLib.text);
   const jpyPerUsd = Number(env.AI_JPY_PER_USD) > 0 ? Number(env.AI_JPY_PER_USD) : null;
   if (provider) log(`AI enabled: provider=${provider.name} model=${provider.model}${provider.endpoint ? ` endpoint=${provider.endpoint}` : ''} shapes=${shapeCount()} price=${price.price ? price.price.join('/') + ' USD/MTok (' + price.source + ')' : 'unknown'}`);
 
@@ -123,6 +130,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     if (b.history != null && (!Array.isArray(b.history) || b.history.length > 12 ||
         b.history.some(h => !h || typeof h.text !== 'string' || h.text.length > 4000 || typeof h.name !== 'string'))) return 'bad history';
     if (b.sid != null && (typeof b.sid !== 'string' || !ID.test(b.sid))) return 'bad sid';
+    if (b.reading != null && b.reading !== 'auto' && b.reading !== 'images') return 'bad reading';
     return checkAttachmentList(b.attachments);
   }
 
@@ -137,24 +145,50 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       text += '<recent_chat>\n' + b.history.map(h => `${xmlText(h.name).slice(0, 60)}: ${xmlText(h.text)}`).join('\n') + '\n</recent_chat>\n';
     }
     text += `\nRequest from ${xmlText(name).slice(0, 60)}:\n${b.prompt}`;
+    // said again next to the request: some models (gpt-oss) answered in English otherwise
+    text += '\n\n(Write your answer in the language of this request.)';
     // documents first, then the diagram and the request
     return { role: 'user', content: [...attached, { type: 'text', text }] };
   }
 
   const textOf = content => content.filter(b => b.type === 'text').map(b => b.text).join('');
 
+  // Reads the attachments and turns PDFs into page text (+ images); null after
+  // an error response. reading: "auto" (text, images on request) or "images"
+  // (Claude: the PDF as it is; others: images of the first pages). AI_DOC_READING
+  // sets the default; AI_DOC_READING=native always sends PDFs as they are (Claude).
+  const defaultReading = env.AI_DOC_READING === 'images' || env.AI_DOC_READING === 'native' ? 'images' : 'auto';
+  async function readFiles(res, body) {
+    try {
+      const attached = readAttachments(body.attachments, { pdf: !provider.accepts || provider.accepts.pdf !== false,
+        image: !provider.accepts || provider.accepts.image !== false });
+      if (!canTakePdf) {
+        const i = attached.meta.findIndex(m => m.kind === 'pdf');
+        if (i >= 0) throw new AttachmentError('pdf_unsupported', attached.meta[i].name);
+      }
+      const pdfs = await preparePdfs(attached.blocks, {
+        reading: env.AI_DOC_READING === 'native' ? 'images' : body.reading || defaultReading,
+        canReadPdf: !provider.accepts || provider.accepts.pdf !== false,
+        canSeeImages: !provider.accepts || provider.accepts.image !== false,
+      });
+      for (const m of pdfs.meta) Object.assign(attached.meta[m.index - 1], { reading: m.reading, ...(m.pages ? { pages: m.pages } : {}) });
+      return { blocks: pdfs.blocks, meta: attached.meta, docs: pdfs.docs };
+    } catch (e) {
+      if (!(e instanceof AttachmentError)) throw e;
+      sendJson(res, e.code === 'too_large' || e.code === 'image_too_large' ? 413 : 400, { error: e.code, file: e.file });
+      return null;
+    }
+  }
+
   // ---------- POST /api/rooms/:room/ai ----------
   async function run(req, res, { room, user, body }) {
     const bad = checkRequest(body);
     if (bad) return sendJson(res, bad === 'too_large' || bad === 'too_many_files' ? 413 : 400, { error: bad });
-    let attached = { blocks: [], meta: [] };
-    try {
-      attached = readAttachments(body.attachments, { pdf: !provider.accepts || provider.accepts.pdf !== false,
-        image: !provider.accepts || provider.accepts.image !== false });
-    } catch (e) {
-      if (!(e instanceof AttachmentError)) throw e;
-      return sendJson(res, e.code === 'too_large' || e.code === 'image_too_large' ? 413 : 400, { error: e.code, file: e.file });
-    }
+    const attached = await readFiles(res, body);
+    if (!attached) return;
+    // the view_pages tool only when a PDF can be looked at page by page
+    const tools = attached.docs.length ? [...TOOLS, VIEW_PAGES_TOOL] : TOOLS;
+    let viewed = 0;
     const files = attached.meta.map(m => ({ name: m.name, kind: m.kind, bytes: m.bytes }));
     if (busy.has(room)) {
       const other = runs.get(busy.get(room));
@@ -191,7 +225,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     try {
       for (steps = 1; steps <= maxSteps; steps++) {
         const turn = await provider.turn({
-          system: SYSTEM_PROMPT, tools: TOOLS, messages, signal: ctrl.signal,
+          system: SYSTEM_PROMPT, tools, messages, signal: ctrl.signal,
           onText: t => sse('text', { t }),
         });
         for (const k in usage) usage[k] += turn.usage[k] || 0;
@@ -204,7 +238,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
         if (stop === 'refusal') { outcome = 'refused'; break; }
         const calls = turn.content.filter(b => b.type === 'tool_use');
         if (!calls.length) break;
-        const results = calls.map(call => {
+        const results = await Promise.all(calls.map(async call => {
           toolCounts[call.name] = (toolCounts[call.name] || 0) + 1;
           const result = (content, isError = false) => ({ type: 'tool_result', tool_use_id: call.id, content, ...(isError ? { is_error: true } : {}) });
           if (stop === 'max_tokens') {
@@ -226,8 +260,15 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
             sse('tool', { name: call.name, ops: ops.length });
             return result(`Accepted ${r.ops.length} operations. The proposal now has ${ops.length} operations.`);
           }
+          if (call.name === 'view_pages' && attached.docs.length) {
+            const r = await viewPages(attached.docs, input, viewed).catch(() => ({ error: 'The pages could not be drawn.' }));
+            if (r.error) return result(r.error, true);
+            viewed += r.pages.length;
+            sse('tool', { name: call.name, pages: r.pages });
+            return result(r.content);
+          }
           return result('Unknown tool ' + String(call.name).slice(0, 40), true);
-        });
+        }));
         messages.push({ role: 'user', content: results });
         if (steps === maxSteps) outcome = 'step_limit';
       }
@@ -267,7 +308,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     await audit({ kind: 'run', run: runId, room, user: { sub: user.sub || null, name }, provider: provider.name, model: provider.model,
       ...(auditPrompts ? { prompt: body.prompt } : {}), prompt_chars: body.prompt.length,
       prompt_sha256: crypto.createHash('sha256').update(body.prompt).digest('hex'),
-      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), steps: Math.min(steps, maxSteps), stop, usage, usd, tools: toolCounts, ops: counts, outcome,
+      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), ...(viewed ? { pages_viewed: viewed } : {}), steps: Math.min(steps, maxSteps), stop, usage, usd, tools: toolCounts, ops: counts, outcome,
       ...(error ? { error: error.code } : {}) });
     sse('done', {});
     open = false;
@@ -325,20 +366,20 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   async function estimate(req, res, { body }) {
     const bad = checkRequest(body);
     if (bad) return sendJson(res, bad === 'too_large' || bad === 'too_many_files' ? 413 : 400, { error: bad });
-    let attached;
-    try {
-      attached = readAttachments(body.attachments, { pdf: !provider.accepts || provider.accepts.pdf !== false,
-        image: !provider.accepts || provider.accepts.image !== false });
-    } catch (e) {
-      if (!(e instanceof AttachmentError)) throw e;
-      return sendJson(res, e.code === 'too_large' || e.code === 'image_too_large' ? 413 : 400, { error: e.code, file: e.file });
-    }
+    const attached = await readFiles(res, body);
+    if (!attached) return;
     const messages = [firstMessage(body, 'x', attached.blocks)];
+    const tools = attached.docs.length ? [...TOOLS, VIEW_PAGES_TOOL] : TOOLS;
     let tokens = null, exact = false;
     if (typeof provider.countTokens === 'function') {
-      try { tokens = await provider.countTokens({ system: SYSTEM_PROMPT, tools: TOOLS, messages }); exact = tokens != null; } catch { tokens = null; }
+      try { tokens = await provider.countTokens({ system: SYSTEM_PROMPT, tools, messages }); exact = tokens != null; } catch { tokens = null; }
     }
-    if (tokens == null) tokens = estimateTokens(messages, attached.meta, body.attachments);
+    // PDFs still sent as they are (Claude, "images" reading) are counted by pages
+    // (converted PDFs are already text and images in the messages)
+    if (tokens == null) tokens = estimateTokens(messages,
+      attached.meta.map(m => (m.kind === 'pdf' && m.reading && m.reading !== 'native' ? { ...m, kind: 'pdf-converted' } : m)), body.attachments);
+    // page images the model may ask for (view_pages): a few pages in the upper estimate
+    const extra = attached.docs.length ? 4 * 1300 : 0;
     const p = price.price;
     // input: reading it once (cache write) and again on up to six tool round trips
     // (cache reads); output: 2k to 20k tokens, and up to 40k tokens of growing
@@ -348,7 +389,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       input: (tokens * p[2] + 6 * tokens * p[3]) / 1e6,
       low: (tokens * p[2] + 2000 * p[1]) / 1e6,
       // plus the conversation that grows on each round trip (tool calls and results, not cached)
-      high: (tokens * p[2] + 6 * tokens * p[3] + 40000 * p[0] + 20000 * p[1]) / 1e6,
+      high: (tokens * p[2] + 6 * tokens * p[3] + (40000 + extra) * p[0] + 20000 * p[1]) / 1e6,
     } : null;
     return sendJson(res, 200, { tokens, exact, usd, confirmUsd });
   }
@@ -423,7 +464,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       confirmUsd: Number(env.AI_CONFIRM_USD ?? 0.3),
       // what the browser may attach (checked again here)
       files: provider ? { max: LIMITS.files, totalBytes: LIMITS.totalBytes, imageBytes: LIMITS.imageBytes,
-        pdf: !provider.accepts || provider.accepts.pdf !== false,
+        pdf: canTakePdf,
         image: !provider.accepts || provider.accepts.image !== false } : null }),
     chat: async room => (await chatOf(room)).slice(-100),
     run, report, onLeave, officialRun, estimate,
