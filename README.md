@@ -290,7 +290,7 @@ npm run upgrade-drawio -- v32.x.y           # 上げる（全部合格なら残�
 | 認証 | 未 | ALB の `authenticate-cognito` を前段に置き、`TRUST_ALB_HEADERS=1`、`AWS_REGION`、`ALB_ARN`（必須）を設定すると、ALB が付ける `x-amzn-oidc-data`（ES256 署名、signer＝ALB の ARN）を検証して表示名にします。コードはありますが**未検証**。セッション切れ時の WebSocket の挙動も要実測。Cognito に Entra ID を IdP として登録すれば社員アカウントで入れます |
 | HTTPS | 未 | ALB で終端（ACM 証明書）。認証アクションは HTTPS リスナーが必須です |
 | 権限 | 一部 | `ACCESS_MODE=link` で、編集用／閲覧用リンク（HMAC 鍵）を持つ人だけが開けます。鍵は部屋ごとに固定で期限はなく、無効にするには `ROOM_SECRET` を変える（全部屋のリンクが無効になる）しかありません。利用者ごとの ACL が要るなら、認証（ALB）と組み合わせた部屋ごとのメンバー管理が必要です。WebSocket の Origin 検査と、部屋作成 API の同一オリジン検査は実装済み |
-| 保存先 | 対応 | `STORAGE=file`（Docker ホストのローカル）と `STORAGE=s3`（図と版の履歴を S3 に）を切り替え。S3 は偽の S3 での単体テストとサーバー全体の確認まで（AWS では未確認）。配備の手順は [docs/DEPLOY.md](docs/DEPLOY.md) |
+| 保存先 | 対応 | `STORAGE=file`（Docker ホストのローカル）と `STORAGE=s3`（図と版の履歴を S3 に）を切り替え。S3 は本物の S3 で確認済み（この PC から、と ECS Fargate から。2026-12-06）。配備の手順は [docs/DEPLOY.md](docs/DEPLOY.md) |
 | SharePoint 保存 | 未検証（使わない方針） | `STORAGE=graph` と `GRAPH_TENANT_ID` / `GRAPH_CLIENT_ID` / `GRAPH_CLIENT_SECRET` / `GRAPH_DRIVE_ID` / `GRAPH_FOLDER`。保存は最短 60 秒間隔（保存ごとに SharePoint の版が増えるため）、429 は Retry-After で再試行。権限は文書上 Files.ReadWrite.All が最小（Sites.Selected は明示付与が必要で要検証）。秘密度ラベル付きファイルはアプリのみ認証では更新不可 |
 | 冗長化 | 未 | 1 プロセス（ECS でも 1 タスク、配備は古いタスクを止めてから）で動かします（[docs/DEPLOY.md](docs/DEPLOY.md)）。ルームの状態はプロセスのメモリ上にあります（op ログで再起動からは復旧）。複数台にするなら、ルーム単位のスティッキー振り分けか Redis 等が必要です |
 | 消失範囲 | 対応 | 連番を振った op は中継と同時に `DATA_DIR/oplog/` に追記し、再起動時に復元します（09 でテスト）。追記は中継を待たないため、落ちる直前の数ミリ秒分は失われ得ます。op ログ・AI のチャット・監査ログは `STORAGE=s3` でも `DATA_DIR` に置くので、Docker では永続ボリューム、ECS Fargate では EFS か、消えてよい前提での運用が必要です（[ADR 0020](docs/adr/0020-runtime.md)、未決定） |
