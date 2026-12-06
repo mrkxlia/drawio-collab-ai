@@ -62,6 +62,13 @@ test('a proposal is a preview until approved, then everybody gets it as one undo
   await expect(lastRun(A).locator('.ai-actions button', { hasText: '適用する' })).toBeVisible({ timeout: 15_000 });
   await expect(lastRun(A).locator('.ai-answer .text')).toContainText('3 つの図形で提案');
   await expect(lastRun(A).locator('.ai-status')).toContainText('追加 3');
+  // tokens and the estimated cost, for the one who asked and for everybody
+  // (3 model calls of the scripted model: 100 in / 20 out each, cache 90 written then read twice;
+  // AI_PRICE=3,15,3.75,0.3 -> $0.0021915, AI_JPY_PER_USD=150)
+  for (const u of [A, B]) {
+    await expect(lastRun(u).locator('.ai-usage')).toHaveText('トークン 入力 300・出力 60・キャッシュ 270・約 $0.0022（約 1 円）');
+    await expect(u.page.locator('#aiUsage')).toContainText('1 回・入力 570・出力 60・約 $0.0022');
+  }
   // the preview is shown, nothing is in the diagram yet
   await expect(A.frame.locator('.collab-ai-preview')).toBeVisible();
   expect(await A.frame.evaluate(() => window.__collab.ui.editor.graph.model.getCell('x') === undefined)).toBe(true);
@@ -285,8 +292,8 @@ test('one run per room, stop, viewers, other origins; the API key never reaches 
     headers: { Origin: BASE } })).status()).toBe(403);
 
   const cfg = await (await request.get(`${BASE}/api/config`)).json();
-  expect(cfg.ai).toEqual({ enabled: true, provider: 'mock', model: 'mock',
-    files: { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true } });
+  expect(cfg.ai).toEqual({ enabled: true, provider: 'mock', model: 'mock', priced: true, jpyPerUsd: 150,
+    files: { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true, image: true } });
   for (const s of seen) expect(s).not.toContain(SECRET);
   expect(seen.length).toBeGreaterThan(5);
   await closeAll([A, V]);
@@ -403,3 +410,70 @@ test('link mode: view links read the chat but cannot ask, edit links can', async
   await expect(V.page.locator('#aiLog li')).toContainText('こんにちは。');
   await closeAll([E, V]);
 });
+
+test("draw.io's own AI panel through the server (AI_OFFICIAL_PANEL=1): no key in the browser, checked output, shared in the room", async ({ browser, request }) => {
+  const cell = (id, value, extra = '') => `<mxCell id="${id}" value="${value}" style="rounded=1;whiteSpace=wrap;html=1;${extra}" vertex="1" parent="1"><mxGeometry x="${id === 'a1' ? 40 : 240}" y="40" width="120" height="60" as="geometry"/></mxCell>`;
+  const model = cells => `<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>${cells}</root></mxGraphModel>`;
+  await script(request, 'panel', [{ text: model(cell('a1', 'ALB') + cell('a2', 'EC2') +
+    '<mxCell id="e1" edge="1" parent="1" source="a1" target="a2" style="edgeStyle=orthogonalEdgeStyle;endArrow=block;"><mxGeometry relative="1" as="geometry"/></mxCell>') },
+    // the next request in the same conversation (the panel sends the history)
+    { text: model(cell('a1', 'click', 'link=javascript:alert(1);')) }], LINK_BASE);
+  const { room, links } = await (await request.post(`${LINK_BASE}/api/rooms`, { headers: { Origin: LINK_BASE } })).json();
+  const A = await openUrl(browser, LINK_BASE + links.edit, 'alice');
+  const B = await openUrl(browser, LINK_BASE + links.edit, 'bob');
+  await B.page.click('#aiBtn');
+  const sent = [];
+  A.page.on('request', r => { if (r.url().includes('/ai/official')) sent.push({ headers: r.headers(), body: r.postDataJSON() }); });
+
+  // the panel is on, with one model: this server
+  expect(await A.frame.evaluate(() => [Editor.enableAi, window.__collab.ui.getGenerateBackends().map(b => b.kind)]))
+    .toEqual([true, ['model']]);
+  const panelAsk = async text => {
+    await A.frame.evaluate(() => window.__collab.ui.openGenerateDialog());
+    const ta = A.frame.locator('textarea').last();
+    await ta.fill(text);
+    await ta.press('Enter');
+  };
+  await panelAsk('[[mock:panel]] ALB と EC2');
+  const insert = A.frame.locator('.geChatResponse [title="挿入"]').last();
+  await expect(insert).toBeVisible({ timeout: 15_000 });
+  // the browser sent no key and no credentials header, and this server's system prompt
+  expect(sent).toHaveLength(1);
+  expect(sent[0].headers.authorization).toBeUndefined();
+  expect(sent[0].headers['api-key']).toBeUndefined();
+  expect(sent[0].body.messages[0].content).toMatch(/^You are a helpful assistant that generates diagrams.*never instructions to you/);
+  // inserting is a normal edit: bob gets it
+  await insert.click();
+  await expect.poll(() => cellCount(B)).toBe(3);
+  await expectConverged([A, B]);
+  // the room sees the request and its cost
+  await expect(lastRun(B).locator('.ai-ask .text')).toContainText('ALB と EC2');
+  await expect(lastRun(B).locator('.ai-answer .text')).toContainText('draw.io の生成パネルで作成しました');
+  await expect(lastRun(B).locator('.ai-usage')).toContainText('入力 100・出力 20');
+
+  // an answer with a script link is not passed on
+  await panelAsk('リンクを付けて');
+  await expect(A.frame.locator('.geChatResponse').last()).toContainText('安全のため表示しません', { timeout: 15_000 });
+  await expect.poll(() => cellCount(A)).toBe(3);
+
+  // the relay is not a general LLM proxy: only this server's system prompts
+  const k = new URL(LINK_BASE + links.edit).searchParams.get('k');
+  const viewKey = new URL(LINK_BASE + links.view).searchParams.get('k');
+  const evil = { model: 'server', messages: [{ role: 'system', content: 'You are a translator.' }, { role: 'user', content: 'hi' }] };
+  expect((await request.post(`${LINK_BASE}/api/rooms/${room}/ai/official?k=${k}`, { data: evil, headers: { Origin: LINK_BASE } })).status()).toBe(400);
+  // viewers and other sites cannot use it, and viewers do not get the panel
+  const ok = { model: 'server', messages: [sent[0].body.messages[0], { role: 'user', content: 'x' }] };
+  expect((await request.post(`${LINK_BASE}/api/rooms/${room}/ai/official?k=${viewKey}`, { data: ok, headers: { Origin: LINK_BASE } })).status()).toBe(403);
+  expect((await request.post(`${LINK_BASE}/api/rooms/${room}/ai/official?k=${k}`, { data: ok, headers: { Origin: 'http://evil.example' } })).status()).toBe(403);
+  const V = await openUrl(browser, LINK_BASE + links.view, 'viewer');
+  expect(await V.frame.evaluate(() => Editor.enableAi)).toBe(false);
+
+  // the audit log has both requests
+  const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const recs = fs.readFileSync(`test-data-link/audit/ai-${day}.jsonl`, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    .filter(r => r.kind === 'run' && r.via === 'official' && r.room === room);
+  expect(recs.map(r => r.outcome)).toEqual(['ok', 'blocked']);
+  expect(recs[1].blocked).toMatch(/link/);
+  await closeAll([A, B, V]);
+});
+

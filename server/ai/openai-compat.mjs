@@ -67,6 +67,20 @@ export function createOpenAiProvider(env, { fetchImpl = fetch } = {}) {
   // Azure OpenAI accepts "api-key: <key>"; everything else "Authorization: Bearer <key>"
   const keyHeader = (env.AI_API_KEY_HEADER || 'authorization').toLowerCase();
   const maxTokens = Number(env.AI_MAX_TOKENS || 16000);
+  // newer OpenAI models (and Azure OpenAI for them) take max_completion_tokens instead of max_tokens
+  const maxTokensParam = env.AI_MAX_TOKENS_PARAM || 'max_tokens';
+  if (!/^(max_tokens|max_completion_tokens)$/.test(maxTokensParam)) throw new Error('AI_MAX_TOKENS_PARAM must be max_tokens or max_completion_tokens');
+  // classic Azure OpenAI URLs (/openai/deployments/<name>) need ?api-version=
+  const url = base + '/chat/completions' + (env.AI_API_VERSION ? '?api-version=' + encodeURIComponent(env.AI_API_VERSION) : '');
+  // more headers for a proxy (LiteLLM tags, a gateway's own key): AI_EXTRA_HEADERS='{"x-litellm-tags":"drawio"}'
+  let extraHeaders = {};
+  if (env.AI_EXTRA_HEADERS) {
+    try { extraHeaders = JSON.parse(env.AI_EXTRA_HEADERS); } catch { throw new Error('AI_EXTRA_HEADERS must be a JSON object'); }
+    if (!extraHeaders || typeof extraHeaders !== 'object' || Array.isArray(extraHeaders) ||
+        Object.values(extraHeaders).some(v => typeof v !== 'string')) throw new Error('AI_EXTRA_HEADERS must be a JSON object of strings');
+  }
+  // some servers reject stream_options (then usage is not reported)
+  const streamUsage = env.AI_STREAM_USAGE !== '0';
 
   return {
     name: 'openai',
@@ -74,15 +88,17 @@ export function createOpenAiProvider(env, { fetchImpl = fetch } = {}) {
     accepts: { image: true, pdf: false },
     model,
     async turn({ system, tools, messages, signal, onText }) {
-      const headers = { 'content-type': 'application/json' };
+      const headers = { ...extraHeaders, 'content-type': 'application/json' };
       if (key) headers[keyHeader] = keyHeader === 'authorization' ? 'Bearer ' + key : key;
-      const res = await fetchImpl(base + '/chat/completions', {
+      const res = await fetchImpl(url, {
         method: 'POST', headers, signal,
         body: JSON.stringify({
-          model, stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens,
+          model, stream: true, ...(streamUsage ? { stream_options: { include_usage: true } } : {}), [maxTokensParam]: maxTokens,
           messages: toOpenAiMessages(system, messages),
-          tools: tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.input_schema } })),
-          tool_choice: 'auto',
+          ...(tools.length ? {
+            tools: tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.input_schema } })),
+            tool_choice: 'auto',
+          } : {}),
         }),
       });
       if (!res.ok) {
@@ -100,9 +116,11 @@ export function createOpenAiProvider(env, { fetchImpl = fetch } = {}) {
         let chunk;
         try { chunk = JSON.parse(data); } catch { continue; }
         if (chunk.usage) {
-          usage.input = chunk.usage.prompt_tokens || 0;
+          // prompt_tokens includes the cached ones; keep input = not cached (as the Claude API reports it)
+          const cached = chunk.usage.prompt_tokens_details?.cached_tokens || 0;
+          usage.input = Math.max(0, (chunk.usage.prompt_tokens || 0) - cached);
           usage.output = chunk.usage.completion_tokens || 0;
-          usage.cacheRead = chunk.usage.prompt_tokens_details?.cached_tokens || 0;
+          usage.cacheRead = cached;
         }
         const choice = chunk.choices && chunk.choices[0];
         if (!choice) continue;

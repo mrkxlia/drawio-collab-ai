@@ -228,6 +228,14 @@ async function route(req, res) {
   if (/^\/r\/[A-Za-z0-9_-]{1,64}$/.test(p)) return sendFile(req, res, path.join(PUBLIC_DIR, 'room.html'));
   if (p === '/healthz') { res.writeHead(200); return res.end('ok'); }
   if (p.startsWith('/api/')) return api(req, res, p, url);
+  // draw.io's own AI panel (AI_OFFICIAL_PANEL=1): its configuration follows
+  // PreConfig.js in the same file, so that it is in place before draw.io starts
+  // (server/ai/official.mjs). Off: the plain file below.
+  if (p === '/drawio/js/PreConfig.js' && ai.official) {
+    const body = (await fs.readFile(path.join(PUBLIC_DIR, 'PreConfig.js'), 'utf8')) + '\n' + ai.officialScript();
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    return res.end(req.method === 'HEAD' ? undefined : body);
+  }
   if (p.startsWith('/collab/')) {
     const f = safeJoin(PUBLIC_DIR, p.slice('/collab/'.length));
     return sendFile(req, res, f || '');
@@ -287,9 +295,10 @@ async function api(req, res, p, url) {
     // viewers (view links) cannot use the AI
     if (role !== 'edit' || url.searchParams.get('view') === '1') return json(res, 403, { error: 'read only' });
     // a request may carry attached files (20 MB, base64) next to the diagram
-    const body = await readJson(req, mai[2] ? 256 * 1024 : 32 * 1024 * 1024);
+    const body = await readJson(req, mai[2] && mai[2] !== 'official' ? 256 * 1024 : 32 * 1024 * 1024);
     if (!body) return json(res, 413, { error: 'body too large or not JSON' });
     if (!mai[2]) return ai.run(req, res, { room: mai[1], user: id, body });
+    if (mai[2] === 'official') return ai.officialRun(req, res, { room: mai[1], user: id, body });
     return ai.report(req, res, { room: mai[1], runId: mai[2], user: id, body });
   }
 

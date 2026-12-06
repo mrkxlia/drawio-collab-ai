@@ -9,12 +9,12 @@ const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const STYLE_KEY = /^[A-Za-z][A-Za-z0-9_.]{0,40}$/;
 // values: no markup, quotes or style separators, no script or data URLs
 const STYLE_VALUE = /^[^<>"'`;=\\]{0,400}$/;
-const BAD_URL = /(?:javascript|vbscript|data)\s*:/i;
+export const BAD_URL = /(?:javascript|vbscript|data)\s*:/i;
 // Style keys that load or link something. "image" is allowed only from the
 // catalog (draw.io's own img/lib folder), never written by the model.
 const FORBIDDEN_KEYS = new Set(['link', 'linkTarget', 'editableCssRules', 'imageBackground', 'fillImage']);
 const LIB_IMAGE = /^img\/lib\/[A-Za-z0-9_/.-]+\.svg$/;
-const LABEL_BAD = /<\s*(?:script|iframe|object|embed|foreignObject|svg|img|style|link|meta)\b|\bon[a-z]+\s*=|javascript:|vbscript:|data:text\/html|srcdoc/i;
+export const LABEL_BAD = /<\s*(?:script|iframe|object|embed|foreignObject|svg|img|style|link|meta)\b|\bon[a-z]+\s*=|javascript:|vbscript:|data:text\/html|srcdoc/i;
 
 export const TOOLS = [
   {
@@ -99,6 +99,12 @@ function checkStyleEntry(k, v, fromCatalog) {
   return null;
 }
 
+// a style written by a model outside edit_cells (draw.io's Generate panel):
+// the same rules, with draw.io's own library images and connection points allowed
+export function checkStyleString(style) {
+  return checkStyle(style, true);
+}
+
 function checkStyle(style, fromCatalog = false) {
   if (typeof style !== 'string' || style.length > 2000) return 'style must be a string of at most 2000 characters';
   for (const [k, v] of parseStyle(style)) {
@@ -154,6 +160,8 @@ export function checkEditCells(input, known, totalSoFar = 0) {
     }
     const n = { op: o.op, id: o.id };
     for (const k of ['label', 'x', 'y', 'w', 'h', 'parent']) if (o[k] !== undefined && o[k] !== null) n[k] = o[k];
+    // some models (gpt-oss) send the two characters \ and n for a line break: make it one
+    if (typeof n.label === 'string') n.label = n.label.replace(/\\n/g, '\n');
 
     if (o.op === 'add') {
       if (ids.has(o.id)) return err(`id "${o.id}" already exists: use a new id like "n1"`);

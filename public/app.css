@@ -67,6 +67,9 @@ iframe { flex: 1; border: 0; width: 100%; min-width: 0; }
   border-left: 3px solid #7c3aed; }
 #aiLog .ai-status { color: var(--muted); font-size: 12px; margin-top: 4px; }
 #aiLog .ai-status:empty { display: none; }
+#aiLog .ai-usage { color: var(--muted); font-size: 11px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+#aiLog .ai-usage:empty { display: none; }
+#aiUsage { font-variant-numeric: tabular-nums; }
 #aiLog .ai-status[data-kind="ok"] { color: var(--ok-fg); }
 #aiLog .ai-status[data-kind="warn"] { color: var(--bad-fg); }
 #aiLog .ai-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }

@@ -269,19 +269,22 @@
     connection: 'AI に接続できませんでした',
     upstream: 'AI 側でエラーが起きました。もう一度送ってください',
     bad_request: 'この依頼は処理できませんでした',
+    unsupported_input: 'このモデルは添付した資料の種類（画像・PDF）を読めません',
   };
   // why the server refused attached files
   const FILE_ERRORS = {
     too_many_files: '添付できる資料は 5 個までです',
     too_large: '資料が大きすぎます（合計 20MB まで）',
     image_too_large: '画像が大きすぎます',
-    pdf_unsupported: 'この AI は PDF を読めません（Claude のみ対応）。画像にして添付してください',
+    pdf_unsupported: 'この AI（モデル）は PDF を読めません。画像にして添付してください',
+    image_unsupported: 'この AI（モデル）は画像を読めません',
     old_office: '古い形式（.doc / .xls / .ppt）は読めません。.docx / .xlsx / .pptx で保存し直してください',
     broken_file: '資料を開けませんでした（壊れているか、パスワード付きの可能性があります）',
     unsupported_type: 'この形式の資料は読めません',
   };
   let aiFileLimits = { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true };
   let aiFiles = []; // { name, bytes, data (base64) }
+  let aiPriced = false, aiJpyPerUsd = null; // from /api/config
 
   try {
     const cfg = await fetch('/api/config', { cache: 'no-store' }).then(r => r.json());
@@ -290,6 +293,8 @@
       $('aiBtn').title = 'AI アシスタント（' + (cfg.ai.model || cfg.ai.provider) + '）';
       if (!view) $('aiForm').hidden = false;
       if (cfg.ai.files) aiFileLimits = cfg.ai.files;
+      aiPriced = !!cfg.ai.priced;
+      aiJpyPerUsd = cfg.ai.jpyPerUsd || null;
     }
   } catch { /* no AI */ }
 
@@ -330,6 +335,37 @@
     return e;
   }
   const scrollChat = () => { const l = $('aiLog'); l.scrollTop = l.scrollHeight; };
+  // tokens and the estimated cost (list prices; the server sends usd = null when the price is unknown)
+  const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n || 0);
+  const money = usd => '約 $' + (usd < 0.01 ? usd.toFixed(4) : usd < 1 ? usd.toFixed(3) : usd.toFixed(2)) +
+    (aiJpyPerUsd ? `（約 ${Math.max(1, Math.round(usd * aiJpyPerUsd)).toLocaleString('ja-JP')} 円）` : '');
+  function usageText(u, usd) {
+    if (!u) return '';
+    const cache = (u.cacheRead || 0) + (u.cacheWrite || 0);
+    return `トークン 入力 ${tok(u.input)}・出力 ${tok(u.output)}${cache ? `・キャッシュ ${tok(cache)}` : ''}` +
+      (typeof usd === 'number' ? `・${money(usd)}` : aiPriced ? '' : '（料金は不明）');
+  }
+  function setUsage(r, u, usd) {
+    // nothing was used (for example refused before the model ran): show nothing
+    if (!r || !r.el || !u || !((u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0))) return;
+    r.usage = u;
+    r.usd = typeof usd === 'number' ? usd : null;
+    r.el.querySelector('.ai-usage').textContent = usageText(u, r.usd);
+    updateRoomUsage();
+  }
+  // the total of this room's runs in the chat
+  function updateRoomUsage() {
+    let n = 0, input = 0, output = 0, usd = 0, priced = 0;
+    for (const [, r] of aiRuns) {
+      if (!r.usage) continue;
+      n++; input += (r.usage.input || 0) + (r.usage.cacheRead || 0) + (r.usage.cacheWrite || 0); output += r.usage.output || 0;
+      if (typeof r.usd === 'number') { usd += r.usd; priced++; }
+    }
+    const box = $('aiUsage');
+    box.hidden = !n;
+    box.textContent = n ? `この部屋の AI 利用（チャットに残っている分）：${n} 回・入力 ${tok(input)}・出力 ${tok(output)}` +
+      (priced ? `・${money(usd)}${priced < n ? `（料金不明 ${n - priced} 回を除く）` : ''}` : '') : '';
+  }
   const countsText = c => [c.add ? `追加 ${c.add}` : '', c.update ? `変更 ${c.update}` : '', c.delete ? `削除 ${c.delete}` : '']
     .filter(Boolean).join('・') || '変更なし';
 
@@ -348,7 +384,7 @@
         ask.append(ul);
       }
       const ans = el('div', 'ai-answer');
-      ans.append(el('span', 'who', 'AI'), el('span', 'text', ''), el('div', 'ai-status'), el('div', 'ai-actions'));
+      ans.append(el('span', 'who', 'AI'), el('span', 'text', ''), el('div', 'ai-status'), el('div', 'ai-usage'), el('div', 'ai-actions'));
       li.append(ask, ans);
       $('aiLog').append(li);
       r.el = li;
@@ -390,6 +426,7 @@
       return;
     }
     const r = runItem(e.run, null);
+    if (e.usage && (e.ev === 'proposal' || e.ev === 'answer' || e.ev === 'error')) setUsage(r, e.usage, e.usd);
     if (e.ev === 'proposal') {
       setText(r, e.text || '');
       if (r.state !== 'applied' && r.state !== 'rejected') {
@@ -531,6 +568,8 @@
         } else if (ev === 'text' && run) {
           streamed += d.t;
           setText(aiRuns.get(run), streamed.trim());
+        } else if (ev === 'usage' && run) {
+          setUsage(aiRuns.get(run), d.usage, d.usd);
         } else if (ev === 'tool' && run) {
           const r = aiRuns.get(run);
           if (d.name === 'search_shapes') setStatus(r, `図形を探しています（${d.query}）…`);
@@ -651,6 +690,7 @@
         try {
           if (/^(doc|xls|ppt)$/i.test(ext)) throw new Error('old_office');
           if ((file.type || '').startsWith('image/')) {
+            if (aiFileLimits.image === false) throw new Error('image_unsupported');
             f = await prepareImage(new File([file], name, { type: file.type }));
           } else if (/^pdf$/i.test(ext) || file.type === 'application/pdf') {
             if (!aiFileLimits.pdf) throw new Error('pdf_unsupported');

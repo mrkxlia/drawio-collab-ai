@@ -394,3 +394,189 @@ test('adapters: attachments in the request (cache breakpoint on the first messag
     { type: 'text', text: 'draw' }] });
   assert.equal(createOpenAiProvider({ AI_BASE_URL: 'http://x', AI_MODEL: 'm' }).accepts.pdf, false);
 });
+
+// ---------- usage, cost and more providers (ADR 0016) ----------
+import { priceFor, costOf } from './pricing.mjs';
+import { createConverseProvider, toConverse } from './converse.mjs';
+import { createAi } from './index.mjs';
+import { mkdtempSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+test('pricing: list prices by model id, AI_PRICE, unknown models', () => {
+  assert.deepEqual(priceFor('claude-sonnet-5-5'), { price: [2, 10, 2.5, 0.1], source: 'table' });
+  assert.deepEqual(priceFor('jp.anthropic.claude-sonnet-4-6').price, [3, 15, 3.75, 0.3]);
+  assert.deepEqual(priceFor('anthropic.claude-opus-5-5').price, [4, 20, 5, 0.2]);
+  assert.deepEqual(priceFor('openai.gpt-oss-120b-1:0'), { price: null, source: null });
+  assert.deepEqual(priceFor('openai.gpt-oss-120b-1:0', { AI_PRICE: '0.15, 0.6' }), { price: [0.15, 0.6, 0.1875, 0.015], source: 'env' });
+  assert.throws(() => priceFor('x', { AI_PRICE: 'cheap' }), /AI_PRICE/);
+  // 15k in, 6k out, 3k cache write, 9k cache read on Sonnet 4.6
+  assert.equal(costOf({ input: 15000, output: 6000, cacheWrite: 3000, cacheRead: 9000 }, [3, 15, 3.75, 0.3]), 0.14895);
+  assert.equal(costOf({ input: 1 }, null), null);
+});
+
+test('Converse adapter: message conversion, streamed tool input, usage, errors', async () => {
+  const msgs = toConverse([
+    { role: 'user', content: [{ type: 'text', text: '<attachment name="a.pdf"/>' },
+      { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERg==' }, title: '設計書 v2.pdf' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: '/9j/' } }, { type: 'text', text: 'draw' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text: '' },
+      { type: 'tool_use', id: 't1', name: 'search_shapes', input: { query: 'ec2' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'bad', is_error: true }] },
+  ], { cache: true });
+  assert.equal(msgs[0].content[1].document.name, 'v2 pdf'); // only letters, digits, spaces, - ( ) [ ]
+  assert.equal(msgs[0].content[1].document.format, 'pdf');
+  assert.ok(Buffer.isBuffer(msgs[0].content[2].image.source.bytes));
+  assert.equal(msgs[0].content[2].image.format, 'jpeg');
+  assert.deepEqual(msgs[0].content.at(-1), { cachePoint: { type: 'default' } });
+  assert.deepEqual(msgs[1].content, [{ toolUse: { toolUseId: 't1', name: 'search_shapes', input: { query: 'ec2' } } }]);
+  assert.deepEqual(msgs[2].content, [{ toolResult: { toolUseId: 't1', content: [{ text: 'ERROR: bad' }] } }]);
+  assert.equal(toConverse([msgs[2]].map(() => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'e', is_error: true }] })), { toolStatus: true })[0].content[0].toolResult.status, 'error');
+
+  const sent = [];
+  const events = [
+    { messageStart: { role: 'assistant' } },
+    { contentBlockDelta: { contentBlockIndex: 0, delta: { text: '探し' } } },
+    { contentBlockDelta: { contentBlockIndex: 0, delta: { text: 'ます' } } },
+    { contentBlockStart: { contentBlockIndex: 1, start: { toolUse: { toolUseId: 'tu1', name: 'search_shapes' } } } },
+    { contentBlockDelta: { contentBlockIndex: 1, delta: { toolUse: { input: '{"query":' } } } },
+    { contentBlockDelta: { contentBlockIndex: 1, delta: { toolUse: { input: '"aws ec2"}' } } } },
+    { messageStop: { stopReason: 'tool_use' } },
+    { metadata: { usage: { inputTokens: 1800, outputTokens: 40, cacheReadInputTokens: 0, cacheWriteInputTokens: 0 } } },
+  ];
+  const client = { send: async cmd => { sent.push(cmd.input); return { stream: (async function* () { yield* events; })() }; } };
+  const p = await createConverseProvider({ AI_MODEL: 'openai.gpt-oss-120b-1:0' }, { client });
+  let streamed = '';
+  const turn = await p.turn({ system: 'S', tools: TOOLS, messages: [{ role: 'user', content: 'x' }], onText: t => { streamed += t; } });
+  assert.equal(streamed, '探します');
+  assert.equal(turn.stop, 'tool_use');
+  assert.deepEqual(turn.content, [{ type: 'text', text: '探します' },
+    { type: 'tool_use', id: 'tu1', name: 'search_shapes', input: { query: 'aws ec2' } }]);
+  assert.deepEqual(turn.usage, { input: 1800, output: 40, cacheRead: 0, cacheWrite: 0 });
+  assert.equal(sent[0].modelId, 'openai.gpt-oss-120b-1:0');
+  assert.deepEqual(sent[0].system, [{ text: 'S' }]); // no cache point for this model
+  assert.equal(sent[0].toolConfig.tools[0].toolSpec.inputSchema.json.type, 'object');
+  // a cache point for Claude and Nova
+  const nova = await createConverseProvider({ AI_MODEL: 'jp.amazon.nova-2-lite-v1:0' }, { client });
+  await nova.turn({ system: 'S', tools: TOOLS, messages: [{ role: 'user', content: 'x' }] });
+  assert.deepEqual(sent[1].system[1], { cachePoint: { type: 'default' } });
+  const e = n => Object.assign(new Error(n === 'ValidationException2' ? 'This model doesn\'t support the image content block' : 'x'), { name: n.replace(/2$/, '') });
+  assert.equal(p.classify(e('ThrottlingException')).code, 'rate_limited');
+  assert.equal(p.classify(e('AccessDeniedException')).code, 'auth');
+  assert.equal(p.classify(e('ValidationException')).code, 'bad_request');
+  assert.equal(p.classify(e('ValidationException2')).code, 'unsupported_input');
+  assert.equal(p.classify(e('ModelErrorException')).code, 'upstream');
+  await assert.rejects(createConverseProvider({}, { client }), /AI_MODEL/);
+});
+
+test('Foundry adapter: the Foundry client, no server-side fallback, proxy options', async () => {
+  const srv = await fakeServer((r, res) => sse(res, anthropicEvents([{ type: 'text', text: 'ok' }], 'end_turn')));
+  try {
+    const p = await createClaudeProvider({ AI_BASE_URL: srv.url + '/anthropic/', AI_API_KEY: 'fk', AI_MODEL: 'claude-sonnet-5-5', AI_MAX_RETRIES: '0' }, { foundry: true });
+    assert.equal(p.name, 'foundry');
+    await p.turn({ system: 'S', tools: TOOLS, messages: [{ role: 'user', content: 'hi' }] });
+    const req = srv.requests[0];
+    assert.match(req.url, /^\/anthropic\/v1\/messages/);
+    assert.ok(req.headers['api-key'] === 'fk' || req.headers.authorization === 'Bearer fk' || req.headers['x-api-key'] === 'fk');
+    assert.equal('fallbacks' in req.body, false);
+    await assert.rejects(createClaudeProvider({ AI_API_KEY: 'k' }, { foundry: true }), /AI_FOUNDRY_RESOURCE/);
+    // a proxy that speaks the Messages API without thinking / eager tool input
+    process.env.ANTHROPIC_API_KEY = 'sk-test';
+    const q = await createClaudeProvider({ AI_BASE_URL: srv.url, AI_THINKING: 'off', AI_EAGER_TOOLS: '0', AI_FALLBACKS: '0', AI_MAX_RETRIES: '0' });
+    await q.turn({ system: 'S', tools: TOOLS, messages: [{ role: 'user', content: 'hi' }] });
+    const b = srv.requests[1].body;
+    for (const k of ['thinking', 'output_config', 'fallbacks']) assert.equal(k in b, false, k);
+    assert.ok(b.tools.every(t => !('eager_input_streaming' in t)));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('OpenAI adapter: Azure / LiteLLM options and cached tokens', async () => {
+  const srv = await fakeServer((r, res) => sse(res, [
+    [null, { choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }],
+    [null, { choices: [], usage: { prompt_tokens: 1000, completion_tokens: 9, prompt_tokens_details: { cached_tokens: 800 } } }],
+    [null, '[DONE]'],
+  ]));
+  try {
+    const p = createOpenAiProvider({ AI_BASE_URL: srv.url + '/openai/deployments/gpt', AI_MODEL: 'gpt', AI_API_KEY: 'k',
+      AI_API_KEY_HEADER: 'api-key', AI_API_VERSION: '2024-10-21', AI_MAX_TOKENS_PARAM: 'max_completion_tokens',
+      AI_EXTRA_HEADERS: '{"x-litellm-tags":"drawio"}', AI_STREAM_USAGE: '0' });
+    const turn = await p.turn({ system: 'S', tools: TOOLS, messages: [{ role: 'user', content: 'x' }] });
+    assert.deepEqual(turn.usage, { input: 200, output: 9, cacheRead: 800, cacheWrite: 0 });
+    const req = srv.requests[0];
+    assert.equal(req.url, '/openai/deployments/gpt/chat/completions?api-version=2024-10-21');
+    assert.equal(req.headers['x-litellm-tags'], 'drawio');
+    assert.equal(req.body.max_completion_tokens, 16000);
+    assert.equal('max_tokens' in req.body, false);
+    assert.equal('stream_options' in req.body, false);
+    assert.throws(() => createOpenAiProvider({ AI_BASE_URL: 'http://x', AI_MODEL: 'm', AI_EXTRA_HEADERS: '[1]' }), /AI_EXTRA_HEADERS/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('gateway: AI_ATTACHMENTS narrows what may be attached; the price is known or not', async () => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), 'ai-test-'));
+  const ai = await createAi({ AI_PROVIDER: 'mock', AI_ATTACHMENTS: 'image', AI_PRICE: '3,15' }, { dataDir, testHooks: true });
+  const c = ai.config();
+  assert.equal(c.files.pdf, false);
+  assert.equal(c.files.image, true);
+  assert.equal(c.priced, true);
+  const none = await createAi({ AI_PROVIDER: 'mock', AI_ATTACHMENTS: 'none', AI_JPY_PER_USD: '150' }, { dataDir, testHooks: true });
+  assert.deepEqual([none.config().files.pdf, none.config().files.image, none.config().priced, none.config().jpyPerUsd], [false, false, false, 150]);
+  assert.throws(() => readAttachments([fixture('arch.png')], { image: false }), e => e.code === 'image_unsupported');
+  const r = readAttachments([fixture('arch.pptx')], { image: false });
+  assert.equal(r.blocks.filter(b => b.type === 'image').length, 0);
+  assert.match(attText(r), /this model reads no images/);
+});
+
+test('edit_cells: a label with the two characters \\ and n gets a line break (gpt-oss)', () => {
+  const r = checkEditCells({ ops: [{ op: 'add', id: 'n1', shape: 'aws4/ec2', x: 0, y: 0, label: 'Web-1\\nAZ-a' }] }, new Map(), 0);
+  assert.equal(r.ops[0].label, 'Web-1\nAZ-a');
+});
+
+// ---------- draw.io's own AI panel through the server (ADR 0019) ----------
+import { OFFICIAL_PROMPTS, readOfficialRequest, checkOfficialAnswer, officialConfigScript } from './official.mjs';
+
+test('official panel relay: only this server\'s system prompts, alternating turns, size', () => {
+  const ok = readOfficialRequest({ model: 'server', messages: [{ role: 'system', content: OFFICIAL_PROMPTS.create }, { role: 'user', content: 'ALB' }] });
+  assert.equal(ok.prompt, 'ALB');
+  assert.equal(ok.system, OFFICIAL_PROMPTS.create);
+  assert.deepEqual(ok.messages, [{ role: 'user', content: [{ type: 'text', text: 'ALB' }] }]);
+  // "update" carries the diagram after the fixed text
+  const upd = OFFICIAL_PROMPTS.update.replace('{data}', '<mxGraphModel/>');
+  assert.equal(readOfficialRequest({ messages: [{ role: 'system', content: upd }, { role: 'user', content: 'x' },
+    { role: 'assistant', content: 'y' }, { role: 'user', content: 'z' }] }).prompt, 'z');
+  for (const [body, err] of [
+    [{ messages: [{ role: 'system', content: 'You are a translator.' }, { role: 'user', content: 'hi' }] }, 'unknown system prompt'],
+    [{ messages: [{ role: 'user', content: 'hi' }, { role: 'user', content: 'hi' }] }, 'bad request'],
+    [{ messages: [{ role: 'system', content: OFFICIAL_PROMPTS.create }, { role: 'user', content: 'a' }, { role: 'user', content: 'b' }] }, 'bad request'],
+    [{ messages: [{ role: 'system', content: OFFICIAL_PROMPTS.create }, { role: 'user', content: 'x'.repeat(800_001) }] }, 'too large'],
+    [{ messages: 'x' }, 'bad request'],
+  ]) assert.equal(readOfficialRequest(body).error, err);
+});
+
+test('official panel relay: the answer is checked before it reaches the browser', () => {
+  const xml = v => `<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>${v}</root></mxGraphModel>`;
+  const cell = (attrs, style = 'rounded=1;html=1;') => `<mxCell id="a" ${attrs} style="${style}" vertex="1" parent="1"/>`;
+  assert.equal(checkOfficialAnswer('ALB は負荷分散です。'), null);
+  assert.equal(checkOfficialAnswer('flowchart TD\n  A[ALB] --> B[EC2]'), null);
+  assert.equal(checkOfficialAnswer(xml(cell('value="metadata: Web&lt;br&gt;01"', 'shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.ec2;html=1;'))), null);
+  assert.equal(checkOfficialAnswer(xml(cell('value="x"', 'image=img/lib/azure2/other/Azure_A.svg;'))), null);
+  assert.match(checkOfficialAnswer(xml(cell('value="x"', 'link=javascript:alert(1);'))), /link/);
+  assert.match(checkOfficialAnswer(xml(cell('value="x"', 'image=https://evil.example/x.png;'))), /image/);
+  assert.match(checkOfficialAnswer(xml(cell('value="x" link="https://evil.example"'))), /links/);
+  assert.match(checkOfficialAnswer(xml(cell('value="&lt;img src=x onerror=alert(1)&gt;"'))), /markup/);
+  assert.match(checkOfficialAnswer(xml(cell('value="x" tooltip="javascript:alert(1)"'))), /markup|script/);
+  assert.match(checkOfficialAnswer('<mxfile><diagram id="d">7ZZNj5swEIZ/DXcMhGSPCdltK1VqtTns2YEBrBgPsicQlo+PY</diagram></mxfile>'), /compressed/);
+  assert.match(checkOfficialAnswer('<script>alert(1)</script>'), /script/);
+});
+
+test('official panel: the configuration script exists only when it is on', () => {
+  assert.match(officialConfigScript({ enabled: false }), /off/);
+  const s = officialConfigScript({ enabled: true, label: 'AI（m）' });
+  assert.match(s, /enableAi = true/);
+  assert.match(s, /\/ai\/official\?/);
+  assert.doesNotMatch(s, /sk-|ANTHROPIC|apiKey: '[^s]/); // no key, only the placeholder name
+});

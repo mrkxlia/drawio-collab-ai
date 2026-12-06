@@ -14,6 +14,8 @@ import { TOOLS, checkEditCells } from './tools.mjs';
 import { searchShapes, shapeCount } from './shapes.mjs';
 import { SYSTEM_PROMPT } from './prompt.mjs';
 import { checkAttachmentList, readAttachments, AttachmentError, LIMITS } from './attachments.mjs';
+import { priceFor, costOf } from './pricing.mjs';
+import { officialConfigScript, readOfficialRequest, checkOfficialAnswer } from './official.mjs';
 
 const MAX_STEPS_DEFAULT = 8;
 const CHAT_KEEP = 200;
@@ -24,9 +26,12 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   const kind = (env.AI_PROVIDER || (env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN ? 'anthropic' : 'off')).toLowerCase();
   let provider = null;
   try {
-    if (kind === 'anthropic' || kind === 'bedrock') {
+    if (kind === 'anthropic' || kind === 'bedrock' || kind === 'foundry') {
       const { createClaudeProvider } = await import('./anthropic.mjs');
-      provider = await createClaudeProvider(env, { bedrock: kind === 'bedrock' });
+      provider = await createClaudeProvider(env, { bedrock: kind === 'bedrock', foundry: kind === 'foundry' });
+    } else if (kind === 'bedrock-converse') {
+      const { createConverseProvider } = await import('./converse.mjs');
+      provider = await createConverseProvider(env);
     } else if (kind === 'openai') {
       const { createOpenAiProvider } = await import('./openai-compat.mjs');
       provider = createOpenAiProvider(env);
@@ -41,7 +46,15 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     log('AI disabled:', e.message);
     provider = null;
   }
-  if (provider) log(`AI enabled: provider=${provider.name} model=${provider.model}${provider.endpoint ? ` endpoint=${provider.endpoint}` : ''} shapes=${shapeCount()}`);
+  // what may be attached, narrowed by AI_ATTACHMENTS=image,pdf | image | none (a model without vision, ...)
+  if (provider && env.AI_ATTACHMENTS != null) {
+    const want = String(env.AI_ATTACHMENTS).split(',').map(x => x.trim().toLowerCase());
+    const base = provider.accepts || { image: true, pdf: true };
+    provider.accepts = { image: base.image !== false && want.includes('image'), pdf: base.pdf !== false && want.includes('pdf') };
+  }
+  const price = provider ? priceFor(provider.model, env) : { price: null, source: null };
+  const jpyPerUsd = Number(env.AI_JPY_PER_USD) > 0 ? Number(env.AI_JPY_PER_USD) : null;
+  if (provider) log(`AI enabled: provider=${provider.name} model=${provider.model}${provider.endpoint ? ` endpoint=${provider.endpoint}` : ''} shapes=${shapeCount()} price=${price.price ? price.price.join('/') + ' USD/MTok (' + price.source + ')' : 'unknown'}`);
 
   const maxSteps = Number(env.AI_MAX_STEPS || MAX_STEPS_DEFAULT);
   const auditPrompts = env.AI_AUDIT_PROMPTS !== '0';
@@ -132,7 +145,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     if (bad) return sendJson(res, bad === 'too_large' || bad === 'too_many_files' ? 413 : 400, { error: bad });
     let attached = { blocks: [], meta: [] };
     try {
-      attached = readAttachments(body.attachments, { pdf: !provider.accepts || provider.accepts.pdf !== false });
+      attached = readAttachments(body.attachments, { pdf: !provider.accepts || provider.accepts.pdf !== false,
+        image: !provider.accepts || provider.accepts.image !== false });
     } catch (e) {
       if (!(e instanceof AttachmentError)) throw e;
       return sendJson(res, e.code === 'too_large' || e.code === 'image_too_large' ? 413 : 400, { error: e.code, file: e.file });
@@ -177,6 +191,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
           onText: t => sse('text', { t }),
         });
         for (const k in usage) usage[k] += turn.usage[k] || 0;
+        // tokens (and the estimated cost) so far, while it runs
+        sse('usage', { usage, usd: costOf(usage, price.price) });
         messages.push({ role: 'assistant', content: turn.content });
         stop = turn.stop;
         const text = textOf(turn.content);
@@ -222,29 +238,32 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       clearInterval(beat);
     }
 
+    // what this run cost (an estimate from list prices; null when the model has no known price)
+    const usd = costOf(usage, price.price);
+    const spent = { usage: { ...usage }, usd };
     const counts = { add: 0, update: 0, delete: 0 };
     for (const o of ops) counts[o.op]++;
     const r = runs.get(runId);
     if (outcome === 'ok' || outcome === 'step_limit') {
       if (ops.length) {
         r.state = 'proposed';
-        sse('proposal', { run: runId, ops, text: finalText, counts });
-        await publish(room, { ev: 'proposal', run: runId, name, text: finalText, counts });
+        sse('proposal', { run: runId, ops, text: finalText, counts, ...spent });
+        await publish(room, { ev: 'proposal', run: runId, name, text: finalText, counts, ...spent });
       } else {
         r.state = 'done';
-        sse('answer', { run: runId, text: finalText });
-        await publish(room, { ev: 'answer', run: runId, name, text: finalText });
+        sse('answer', { run: runId, text: finalText, ...spent });
+        await publish(room, { ev: 'answer', run: runId, name, text: finalText, ...spent });
       }
     } else {
       r.state = 'done';
       const code = outcome === 'refused' ? 'refused' : error ? error.code : 'error';
-      sse('error', { run: runId, code, retryable: !!(error && error.retryable) });
-      await publish(room, { ev: 'error', run: runId, name, code });
+      sse('error', { run: runId, code, retryable: !!(error && error.retryable), ...spent });
+      await publish(room, { ev: 'error', run: runId, name, code, ...spent });
     }
     await audit({ kind: 'run', run: runId, room, user: { sub: user.sub || null, name }, provider: provider.name, model: provider.model,
       ...(auditPrompts ? { prompt: body.prompt } : {}), prompt_chars: body.prompt.length,
       prompt_sha256: crypto.createHash('sha256').update(body.prompt).digest('hex'),
-      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), steps: Math.min(steps, maxSteps), stop, usage, tools: toolCounts, ops: counts, outcome,
+      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), steps: Math.min(steps, maxSteps), stop, usage, usd, tools: toolCounts, ops: counts, outcome,
       ...(error ? { error: error.code } : {}) });
     sse('done', {});
     open = false;
@@ -293,14 +312,79 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     }
   }
 
+  // ---------- POST /api/rooms/:room/ai/official: draw.io's own AI panel (AI_OFFICIAL_PANEL=1) ----------
+  // One model turn without tools; the answer (text, Mermaid or draw.io XML)
+  // goes back in the OpenAI shape the panel reads ($.choices[0].message.content).
+  const official = !!provider && env.AI_OFFICIAL_PANEL === '1';
+  const panelError = (res, status, message) => sendJson(res, status, { error: { message } });
+  async function officialRun(req, res, { room, user, body }) {
+    if (!official) return panelError(res, 404, 'draw.io\'s AI panel is off');
+    const r = readOfficialRequest(body);
+    if (r.error) return panelError(res, r.error === 'too large' ? 413 : 400, r.error);
+    if (busy.has(room)) {
+      const other = runs.get(busy.get(room));
+      return panelError(res, 409, (other ? other.name + ' さんの' : '') + 'AI の依頼が実行中です。終わってから送ってください');
+    }
+    const runId = crypto.randomBytes(9).toString('base64url');
+    const name = String(user.name || 'guest').slice(0, 40);
+    busy.set(room, runId);
+    runs.set(runId, { room, token: crypto.randomBytes(18).toString('base64url'), name, sid: null, prompt: r.prompt, state: 'running', time: Date.now() });
+    const ctrl = new AbortController();
+    let done = false;
+    res.on('close', () => { if (!done) ctrl.abort(); });
+    const text = r.prompt.slice(0, 4000);
+    await publish(room, { ev: 'start', run: runId, name, text, via: 'official' });
+    let answer = '', usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outcome = 'ok', error = null, blocked = null;
+    try {
+      const turn = await provider.turn({ system: r.system, tools: [], messages: r.messages, signal: ctrl.signal });
+      usage = { ...usage, ...turn.usage };
+      answer = turn.content.filter(b => b.type === 'text').map(b => b.text).join('');
+      if (turn.stop === 'refusal') outcome = 'refused';
+      blocked = checkOfficialAnswer(answer);
+    } catch (e) {
+      error = provider.classify(e);
+      outcome = error.code === 'aborted' ? 'aborted' : 'error';
+      log('AI panel run failed', room, runId, error.code);
+    } finally {
+      done = true;
+      busy.delete(room);
+      runs.get(runId).state = 'done';
+    }
+    const usd = costOf(usage, price.price);
+    const spent = { usage, usd };
+    if (outcome === 'ok' && blocked) outcome = 'blocked';
+    const note = outcome === 'ok' ? 'draw.io の生成パネルで作成しました（図には、依頼した人が「挿入」か「適用」を押したときに反映されます）'
+      : outcome === 'blocked' ? 'AI の出力に許可されていない内容があったため、渡しませんでした' : null;
+    if (note) await publish(room, { ev: 'answer', run: runId, name, text: note, via: 'official', ...spent });
+    else await publish(room, { ev: 'error', run: runId, name, code: outcome === 'refused' ? 'refused' : error ? error.code : 'error', via: 'official', ...spent });
+    await audit({ kind: 'run', via: 'official', run: runId, room, user: { sub: user.sub || null, name }, provider: provider.name, model: provider.model,
+      ...(auditPrompts ? { prompt: text } : {}), prompt_chars: text.length,
+      prompt_sha256: crypto.createHash('sha256').update(text).digest('hex'),
+      steps: 1, usage, usd, outcome, ...(blocked ? { blocked } : {}), ...(error ? { error: error.code } : {}) });
+    if (outcome === 'aborted') return;
+    if (outcome === 'blocked') {
+      // shown in the panel as the AI's answer
+      return sendJson(res, 200, { choices: [{ message: { role: 'assistant',
+        content: 'この出力は安全のため表示しません（' + blocked + '）。依頼を言い換えてもう一度送ってください。' } }], usage });
+    }
+    if (outcome !== 'ok') return panelError(res, outcome === 'refused' ? 400 : error && error.code === 'rate_limited' ? 429 : 502,
+      outcome === 'refused' ? 'AI がこの依頼を断りました' : 'AI でエラーが起きました');
+    return sendJson(res, 200, { choices: [{ message: { role: 'assistant', content: answer } }], usage });
+  }
+
   return {
     enabled: !!provider,
+    official,
+    officialScript: () => officialConfigScript({ enabled: official, label: 'AI（' + (provider ? provider.model : '') + '）' }),
     config: () => ({ enabled: !!provider, provider: provider ? provider.name : null, model: provider ? provider.model : null,
+      // the browser shows tokens and the estimated cost (priced: whether a list price is known)
+      priced: !!price.price, ...(jpyPerUsd ? { jpyPerUsd } : {}), ...(official ? { officialPanel: true } : {}),
       // what the browser may attach (checked again here)
       files: provider ? { max: LIMITS.files, totalBytes: LIMITS.totalBytes, imageBytes: LIMITS.imageBytes,
-        pdf: !provider.accepts || provider.accepts.pdf !== false } : null }),
+        pdf: !provider.accepts || provider.accepts.pdf !== false,
+        image: !provider.accepts || provider.accepts.image !== false } : null }),
     chat: async room => (await chatOf(room)).slice(-100),
-    run, report, onLeave,
+    run, report, onLeave, officialRun,
   };
 }
 

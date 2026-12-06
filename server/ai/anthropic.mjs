@@ -1,12 +1,15 @@
-// Claude through the Anthropic API (@anthropic-ai/sdk) or Amazon Bedrock
-// (@anthropic-ai/bedrock-sdk, Mantle endpoint). Both take the same Messages
-// API request; only the client and the model id differ.
+// Claude through the Anthropic API (@anthropic-ai/sdk), Amazon Bedrock
+// (@anthropic-ai/bedrock-sdk) or Microsoft Foundry (@anthropic-ai/foundry-sdk).
+// All take the same Messages API request; only the client and the model id
+// differ. AI_BASE_URL also points the Anthropic client at a proxy that speaks
+// the Messages API (for example LiteLLM's /v1/messages); AI_THINKING=off and
+// AI_EAGER_TOOLS=0 leave out fields such a proxy may not accept.
 //
 // turn() runs one model turn with streaming and returns the complete
 // assistant message (content blocks, stop reason, usage). Text deltas are
 // passed to onText as they arrive.
 
-export async function createClaudeProvider(env, { bedrock = false } = {}) {
+export async function createClaudeProvider(env, { bedrock = false, foundry = false } = {}) {
   const { default: Anthropic } = await import('@anthropic-ai/sdk');
   let client, endpoint = null;
   if (bedrock) {
@@ -25,6 +28,20 @@ export async function createClaudeProvider(env, { bedrock = false } = {}) {
     if (endpoint !== 'mantle' && endpoint !== 'invoke') throw new Error('AI_BEDROCK_ENDPOINT must be mantle or invoke');
     const Client = endpoint === 'invoke' ? mod.AnthropicBedrock : mod.AnthropicBedrockMantle;
     client = new Client({ awsRegion: region, maxRetries: 2 });
+  } else if (foundry) {
+    let mod;
+    try { mod = await import('@anthropic-ai/foundry-sdk'); } catch {
+      throw new Error('AI_PROVIDER=foundry needs the optional package @anthropic-ai/foundry-sdk (npm install @anthropic-ai/foundry-sdk)');
+    }
+    // the Foundry resource name (https://<resource>.services.ai.azure.com/anthropic/) or its base URL,
+    // and the key (or ANTHROPIC_FOUNDRY_RESOURCE / _BASE_URL / _API_KEY in the environment)
+    const resource = env.AI_FOUNDRY_RESOURCE || env.ANTHROPIC_FOUNDRY_RESOURCE;
+    const baseURL = env.AI_BASE_URL || env.ANTHROPIC_FOUNDRY_BASE_URL;
+    const apiKey = env.AI_API_KEY || env.ANTHROPIC_FOUNDRY_API_KEY;
+    if (!resource && !baseURL) throw new Error('AI_PROVIDER=foundry needs AI_FOUNDRY_RESOURCE (or AI_BASE_URL)');
+    if (!apiKey) throw new Error('AI_PROVIDER=foundry needs AI_API_KEY (the Foundry key)');
+    client = new mod.AnthropicFoundry({ apiKey, ...(baseURL ? { baseURL } : { resource }),
+      maxRetries: env.AI_MAX_RETRIES != null ? Number(env.AI_MAX_RETRIES) : 2, timeout: 10 * 60 * 1000 });
   } else {
     // ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN, or an `ant auth login` profile) from the environment
     client = new Anthropic({
@@ -37,11 +54,13 @@ export async function createClaudeProvider(env, { bedrock = false } = {}) {
   const effort = env.AI_EFFORT || 'medium';
   const maxTokens = Number(env.AI_MAX_TOKENS || 32000);
   // Server-side fallback when a safety classifier declines (Anthropic API only;
-  // not available on Bedrock). "default" picks the fallback model by category.
-  const fallbacks = !bedrock && env.AI_FALLBACKS !== '0';
+  // not on Bedrock or Foundry; set AI_FALLBACKS=0 behind a proxy). "default" picks the fallback model by category.
+  const fallbacks = !bedrock && !foundry && env.AI_FALLBACKS !== '0';
+  const thinking = env.AI_THINKING !== 'off';
+  const eager = env.AI_EAGER_TOOLS !== '0';
 
   return {
-    name: bedrock ? 'bedrock' : 'anthropic',
+    name: bedrock ? 'bedrock' : foundry ? 'foundry' : 'anthropic',
     model,
     accepts: { image: true, pdf: true },
     endpoint, // bedrock only: 'mantle' or 'invoke'
@@ -53,14 +72,13 @@ export async function createClaudeProvider(env, { bedrock = false } = {}) {
         system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
         // tool inputs stream as they are generated; they are checked after the
         // turn (tools.mjs), and a turn cut off by max_tokens runs no tool
-        tools: tools.map(t => ({ ...t, eager_input_streaming: true })),
+        ...(tools.length ? { tools: eager ? tools.map(t => ({ ...t, eager_input_streaming: true })) : tools } : {}),
         // the first message (attached files, the diagram) is the same on every
         // step of the tool loop: cache it too
         messages: messages.map((m, i) => i !== 0 || !Array.isArray(m.content) || !m.content.length ? m : {
           ...m, content: m.content.map((b, j) => j === m.content.length - 1 ? { ...b, cache_control: { type: 'ephemeral' } } : b),
         }),
-        thinking: { type: 'adaptive' },
-        output_config: { effort },
+        ...(thinking ? { thinking: { type: 'adaptive' }, output_config: { effort } } : {}),
       };
       const stream = fallbacks
         ? client.beta.messages.stream({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' }, { signal })

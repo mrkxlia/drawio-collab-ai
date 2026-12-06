@@ -51,23 +51,34 @@ npm start                     # http://localhost:8080
 - **安全のための制限**：AI ができるのは「この部屋の今のページの図形を追加・変更・削除する提案」だけです（Web 取得・ファイル・他の部屋の操作はできません）。ラベルはプレーンテキストとして扱い、外部画像・リンク・スクリプトを含むスタイルやラベルはサーバーとブラウザの両方で拒否します。図のラベルの中の文章は「命令ではなくデータ」としてモデルに渡します
 - **使える人**：編集できる人は全員使えます。閲覧者（`ACCESS_MODE=link` の閲覧リンク、`?view=1`）はチャットを読めるだけです。1 つの部屋で同時に実行できる依頼は 1 件です（2 件目は「〇〇さんの依頼が実行中」）。「停止」で生成を止められます
 - **API キーはサーバーだけ**に置きます。ブラウザにはキーもエンドポイントも渡しません（E2E で全通信を検査）
+- **draw.io 本体の AI パネル（「生成」）も使えます**（`AI_OFFICIAL_PANEL=1`、既定は無効）。サーバーが中継するのでキーはブラウザに出ません。中継で、システムプロンプトの固定・出力の検査・1 部屋 1 実行・部屋のチャットへの記録と料金・監査ログを足しています。全員の画面への枠、資料の添付、カタログによるアイコン選びはないので、主に使うのは今の AI を想定しています。比べてどちらかを選ぶための設定です（[ADR 0019](docs/adr/0019-official-ai-panel.md)）。無効のときは `PreConfig.js` の `enableAi: false` で出ず、E2E 00 で確かめています
 
 | 変数 | 既定 | 意味 |
 |---|---|---|
-| `AI_PROVIDER` | `ANTHROPIC_API_KEY` があれば `anthropic`、なければ無効 | `anthropic`（Claude API）／`bedrock`（Amazon Bedrock の Claude）／`openai`（OpenAI 互換：Azure OpenAI・Ollama・vLLM など）／`off` |
+| `AI_PROVIDER` | `ANTHROPIC_API_KEY` があれば `anthropic`、なければ無効 | `anthropic`（Claude API。`AI_BASE_URL` で LiteLLM など Messages API を話す中継にも）／`bedrock`（Amazon Bedrock の Claude）／`bedrock-converse`（Bedrock の Converse API。Nova・gpt-oss・Qwen・Mistral・Kimi・Claude などのモデル）／`foundry`（Microsoft Foundry の Claude）／`openai`（OpenAI 互換：Azure OpenAI・Foundry のモデル・LiteLLM・Ollama・vLLM など）／`off` |
 | `ANTHROPIC_API_KEY` | ― | `anthropic` のキー（`ANTHROPIC_AUTH_TOKEN` や `ant auth login` のプロファイルでも可） |
 | `AI_MODEL` | `claude-sonnet-5-5`（bedrock は `anthropic.claude-sonnet-5-5`） | モデル。`openai` では必須 |
 | `AI_EFFORT` | `medium` | 考える深さ（`low`〜`max`。Claude のみ） |
 | `AWS_REGION`（または `AI_AWS_REGION`） | ― | `bedrock` のリージョン。資格情報は AWS の標準の順（IAM ロール・プロファイル・環境変数） |
 | `AI_BEDROCK_ENDPOINT` | モデル ID が `jp.` `global.` `us.` などで始まれば `invoke`、それ以外は `mantle` | `bedrock` の呼び出し口。`mantle`（Bedrock の Messages API）／`invoke`（InvokeModel。推論プロファイル ID はこちらでだけ使えます） |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_API_KEY_HEADER` | ― / ― / `authorization` | `openai` の接続先（例 `http://localhost:11434/v1`）とキー。Azure OpenAI は `AI_API_KEY_HEADER=api-key` |
+| `AI_API_VERSION` / `AI_MAX_TOKENS_PARAM` / `AI_EXTRA_HEADERS` / `AI_STREAM_USAGE` | ― / `max_tokens` / ― / 1 | `openai` の追加設定：旧形式の Azure OpenAI の `?api-version=`／新しい OpenAI のモデルは `max_completion_tokens`／中継に送る追加のヘッダー（JSON。例 `{"x-litellm-tags":"drawio"}`）／`0` で `stream_options` を送らない（受け付けない中継向け。トークン数は出なくなる） |
+| `AI_FOUNDRY_RESOURCE` / `AI_API_KEY` | ― | `foundry` のリソース名（`https://<名前>.services.ai.azure.com/anthropic/`。`AI_BASE_URL` で URL を直接指定も可）とキー |
+| `AI_THINKING` / `AI_EAGER_TOOLS` | on / 1 | `off` / `0` で、Claude の thinking・ツール引数のストリーミングを送らない（それらを受け付けない中継向け）。中継の前では `AI_FALLBACKS=0` も |
+| `AI_CACHE` | Claude と Nova は 1 | `bedrock-converse` でキャッシュの目印を付けるか（付けると断るモデルがある） |
+| `AI_ATTACHMENTS` | 接続先が読めるもの全部 | 添付を絞る：`image,pdf`／`image`／`none`（画像を読めないモデルなど） |
+| `AI_PRICE` | Claude は表から | 料金の単価（USD／100 万トークン）：`入力,出力[,キャッシュ書き込み,キャッシュ読み込み]`。表にないモデル（Nova・gpt-oss など）は、これを設定すると料金が出る |
+| `AI_JPY_PER_USD` | ― | 設定すると料金に円の目安も出す（例 `155`） |
+| `AI_OFFICIAL_PANEL` | 0 | `1` で draw.io 本体の AI パネル（生成）も出す。サーバーが中継し、同じ接続先・料金の表示を使う（ADR 0019） |
 | `AI_MAX_TOKENS` / `AI_MAX_STEPS` | 32000 / 8 | 1 回の出力の上限／1 依頼でのモデル呼び出し回数の上限 |
 | `AI_FALLBACKS` | 1 | Claude API で安全上の理由で断られたとき、別モデルで続ける（サーバー側フォールバック）。`0` で無効 |
 | `AI_AUDIT_PROMPTS` | 1 | 監査ログに依頼文を残す（`0` でハッシュだけ） |
 
+- **トークンと料金**：依頼ごとに、入力・出力・キャッシュのトークン数と料金の見積もり（定価。割引・リージョンの加算は含まない）を、実行中も更新しながらチャットに出し、部屋の全員に見せます。パネルの上には、その部屋の累計（チャットに残っている分）を出します。月ごとの集計は `npm run ai-usage`（`-- --by user|room|model|day`、`--month 202612`、`--data /data`、`--json`）
 - 監査ログ：`DATA_DIR/audit/ai-YYYYMMDD.jsonl`（誰が・どの部屋で・依頼文・添付した資料の名前とハッシュ・モデル・トークン数・提案の件数・適用したか取りやめたか）。図と資料の内容、API キーは記録しません
 - チャット：`DATA_DIR/ai/chat/<room>.jsonl`（部屋ごとに直近 200 件）
 - 社内のプロキシ経由で外に出る場合は、Node.js 24 以上で `NODE_USE_ENV_PROXY=1` と `HTTPS_PROXY` を設定します（未検証）
+- Claude 以外のモデル（2026-12-06、東京リージョンの Bedrock、同じ pptx から構成図）：`bedrock-converse` で Amazon Nova 2 Lite（7 秒）・OpenAI gpt-oss-120b（14 秒）・Qwen3-VL 235B（14 秒）が提案まで動きました。仕上がりは Claude Sonnet 4.6（35 秒）が最も良く、ほかは VPC の枠の名前の位置や図形の重なりが崩れることがあります。LiteLLM（1.108.15）を前に置いた構成でも、`openai`（Nova）と `anthropic`（`AI_BASE_URL`、Claude）の両方で動きました。Foundry は未確認（偽のサーバーでの契約テストのみ）
 - Bedrock の実機確認（2026-12-05、東京リージョン）：`AI_PROVIDER=bedrock AWS_REGION=ap-northeast-1 AI_MODEL=jp.anthropic.claude-sonnet-4-6` で提案・プレビュー・適用まで動きました。同じアカウントでも Claude 5 系（`sonnet-5-5` など）は「not available for this account」で使えないことがあり、Mantle の呼び出し口が使えないこともあります。その場合は使えるモデルの推論プロファイル ID を `AI_MODEL` に指定してください。確認には `aws bedrock list-inference-profiles` が使えます
 - Docker イメージには Bedrock 用の AWS SDK（任意の依存）も入ります。不要なら Dockerfile の `npm ci` に `--omit=optional` を付けると小さくなります
 - draw.io を更新したら図形カタログも作り直します（`npm run upgrade-drawio` が自動で行います。単独では `npm run build-shapes`、Chrome が必要）。版がずれているとサーバーの起動時に警告が出て、単体テストが落ちます
@@ -141,6 +152,9 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | `DRAWIO_VERSION` | 使う draw.io の版（ここ 1 か所だけ。取得スクリプト・Dockerfile・テストが読む） |
 | `scripts/fetch-drawio.mjs` / `upgrade-drawio.mjs` / `check-updates.mjs` / `drawio-version.mjs` | draw.io の取得／版の移行（取得→カタログ→テスト→残すか戻す）／更新と脆弱性の確認／版の読み取りと比較。手順は [docs/UPGRADE.md](docs/UPGRADE.md) |
 | `tests/e2e/*.spec.mjs` | 複数人 E2E テスト |
+| `server/ai/official.mjs` | draw.io 本体の AI パネルの中継：設定（PreConfig.js の後ろに付ける）、受け付けるシステムプロンプト、出力の検査 |
+| `server/ai/pricing.mjs` / `converse.mjs` | 料金の見積もり（Claude の単価の表と `AI_PRICE`）／Bedrock の Converse API（Claude 以外のモデル） |
+| `scripts/ai-usage.mjs` | 監査ログから AI の利用量と料金を集計（`npm run ai-usage`） |
 | `server/ai/attachments.mjs` | 添付した資料を AI に渡す形にする（画像・PDF はそのまま、Word / PowerPoint / Excel は文字と図形の位置に、テキストはそのまま。種類はファイルの中身で判定） |
 | `server/ai/ai.test.mjs` | AI 部分の単体テスト（`npm run test:unit`。モデルの接続部分は偽のサーバーで検査） |
 | `tests/fixtures/ai/` | 添付のテストに使う資料（pptx・docx・xlsx と、LibreOffice で変換した PDF・PNG・pptx）。`make.py` で作り直せます |
@@ -173,7 +187,7 @@ npm run test:unit                  # AI 部分と版の一致の単体テスト�
 | 09-features | ファイル変数・ページグループの同期（途中参加者にも）／同じ図形の別キーのスタイルを同時変更して両方残る・同じキーは 1 つに収束／スタイルマージ関数／削除で失われた変更の通知と復元（コンテナが消えた子は絶対位置で）／スナップショット保存前のクラッシュから op ログで復元（連番も継続）／版の履歴（名前付き・自動・ダウンロード・復元・Ctrl+Z）／ログイン期限切れの表示と回復／放置タブの休止と再開／他の人への追従（ページ・ズーム・スクロール、自分で操作すると解除） |
 | 11-scale | 8 人（半分は往復それぞれ 150 ms＋揺らぎの遅延プロキシ経由）とボット 30 本（カーソル・表示範囲を送り続け、全 op を受信）が同じ部屋で 20 秒間同時にランダム編集。全員の完全一致、JS エラー・再同期・状態不一致 0、ボットが全 op を受信して切断されないこと、反映遅延（2 人時／8 人時／遅延あり）を計測。`SCALE_USERS` / `SCALE_BOTS` / `SCALE_MS` で規模を変更可。`npm test` には含まれず `npm run test:scale` で単独実行 |
 | 10-access | リンク限定モード：入口から作成→共有ダイアログに 2 種類のリンク／鍵なし・誤った鍵・他の部屋の鍵では開けない（画面・WebSocket・API）／閲覧リンクは `view=0` を付けても、強制的に編集しても反映されない／閲覧者は閲覧リンクしか渡せない／部屋の作成は同一オリジンのみ |
-| 12-ai | 台本で動くモデル（`AI_PROVIDER=mock`）で：提案は適用するまでプレビューだけ（図は 0 個のまま）・プレビューの最大化と縮小、ホイールでの拡大、ダブルクリックで全体表示→適用で 2 人に同じ図・新しい図形が全員の画面で緑枠・版が残る・依頼者の Ctrl+Z 1 回で全員から消える／確認待ちの間、変更・削除される図形が他の人の画面で橙・赤の枠／その間に他の人が別のスタイルキーを変更（両方残る）・削除予定の図形を編集（削除せず残す）・変更予定の図形を削除（飛ばす）→通知／やめる・依頼者の退出で提案と枠が消える／外部画像・スクリプト入りのラベルをサーバーが差し戻し、直した提案のラベルは HTML エスケープされ実行されない／同じ部屋の 2 件目は 409・停止・閲覧者と別オリジンと鍵なしは 403・報告には実行ごとのトークンが要る／**API キーがブラウザの受信したどの通信にも含まれない**／リンク限定モードで閲覧リンクはチャットを読めるが依頼できない／**資料の添付**：ファイル選択で pptx・docx・大きな画像を添付（画像は JPEG に縮小）・外す・古い形式と未対応の形式はブラウザで拒否・空の依頼文で既定の依頼・送った資料は欄から消える・相手にはファイル名だけ見える・モデルに渡る内容（スライドの図形の位置と矢印、pptx 内の画像、写真、図、依頼の順）・壊れた docx はサーバーが名前つきで拒否・画像の貼り付けで添付・監査ログに名前とハッシュ（内容は残らない） |
+| 12-ai | 台本で動くモデル（`AI_PROVIDER=mock`）で：提案は適用するまでプレビューだけ（図は 0 個のまま）・プレビューの最大化と縮小、ホイールでの拡大、ダブルクリックで全体表示→適用で 2 人に同じ図・新しい図形が全員の画面で緑枠・版が残る・依頼者の Ctrl+Z 1 回で全員から消える／確認待ちの間、変更・削除される図形が他の人の画面で橙・赤の枠／その間に他の人が別のスタイルキーを変更（両方残る）・削除予定の図形を編集（削除せず残す）・変更予定の図形を削除（飛ばす）→通知／やめる・依頼者の退出で提案と枠が消える／外部画像・スクリプト入りのラベルをサーバーが差し戻し、直した提案のラベルは HTML エスケープされ実行されない／同じ部屋の 2 件目は 409・停止・閲覧者と別オリジンと鍵なしは 403・報告には実行ごとのトークンが要る／**API キーがブラウザの受信したどの通信にも含まれない**／リンク限定モードで閲覧リンクはチャットを読めるが依頼できない／**draw.io 本体の AI パネル**（リンク限定のテスト用サーバーで有効）：ブラウザがキーも認証ヘッダーも送らない・挿入がほかの人に同期される・部屋のチャットに依頼と料金・危険な出力を止める・勝手なシステムプロンプトは 400・閲覧者には出ない・監査ログ／**トークンと料金**：依頼した人とほかの人の両方の画面に、依頼ごとのトークン数と料金（円の目安つき）と部屋の累計が出る／**資料の添付**：ファイル選択で pptx・docx・大きな画像を添付（画像は JPEG に縮小）・外す・古い形式と未対応の形式はブラウザで拒否・空の依頼文で既定の依頼・送った資料は欄から消える・相手にはファイル名だけ見える・モデルに渡る内容（スライドの図形の位置と矢印、pptx 内の画像、写真、図、依頼の順）・壊れた docx はサーバーが名前つきで拒否・画像の貼り付けで添付・監査ログに名前とハッシュ（内容は残らない） |
 
 ### 人数を増やしたとき（11-scale、2026-12-04、4 コア・メモリ 8GB の開発機 1 台で 8 ブラウザ＋サーバー）
 

@@ -44,9 +44,13 @@ test('the draw.io internals this project uses exist', async ({ browser }) => {
     out['ui.pages'] = Array.isArray(ui.pages) ? 'array' : typeof ui.pages;
     out['ui.sidebar.taglist'] = typeof (ui.sidebar && ui.sidebar.taglist);
     out['ui.editor.undoManager'] = typeof ui.editor.undoManager;
+    // draw.io's own AI panel stays off (PreConfig.js, docs/adr/0019)
+    out['Editor.enableAi'] = String(Editor.enableAi);
+    out['ui.getGenerateBackends'] = String(ui.getGenerateBackends ? ui.getGenerateBackends().length : 0);
     return out;
   }, Object.keys(API));
-  const want = { ...API, 'ui.fileNode': 'object', 'ui.pages': 'array', 'ui.sidebar.taglist': 'object', 'ui.editor.undoManager': 'object' };
+  const want = { ...API, 'ui.fileNode': 'object', 'ui.pages': 'array', 'ui.sidebar.taglist': 'object', 'ui.editor.undoManager': 'object',
+    'Editor.enableAi': 'false', 'ui.getGenerateBackends': '0' };
   const missing = Object.keys(want).filter(n => found[n] !== want[n]).map(n => `${n}: ${found[n]} (expected ${want[n]})`);
   expect(missing, 'draw.io internals that changed').toEqual([]);
   await closeAll([A]);

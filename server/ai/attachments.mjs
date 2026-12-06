@@ -63,7 +63,7 @@ export function checkAttachmentList(list) {
 
 // -> { blocks: [content blocks], meta: [{ name, kind, bytes, sha256, ... }] }
 // Throws AttachmentError for files that cannot be used.
-export function readAttachments(list, { pdf = true } = {}) {
+export function readAttachments(list, { pdf = true, image = true } = {}) {
   const blocks = [], meta = [];
   let textBudget = LIMITS.totalTextChars;
   (list || []).forEach((a, i) => {
@@ -73,6 +73,7 @@ export function readAttachments(list, { pdf = true } = {}) {
     const kind = sniff(buf);
     const label = (k, extra = '') => `<attachment index="${i + 1}" name="${xmlEsc(name)}" type="${k}"${extra}>`;
     if (kind && IMAGE_TYPES[kind]) {
+      if (!image) throw new AttachmentError('image_unsupported', name);
       if (buf.length > LIMITS.imageBytes) throw new AttachmentError('image_too_large', name);
       blocks.push({ type: 'text', text: label('image') + '</attachment>' });
       blocks.push({ type: 'image', source: { type: 'base64', media_type: IMAGE_TYPES[kind], data: a.data } });
@@ -84,7 +85,7 @@ export function readAttachments(list, { pdf = true } = {}) {
       blocks.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: a.data }, title: name });
       meta.push({ name, kind: 'pdf', bytes: buf.length, sha256 });
     } else if (kind === 'zip') {
-      const doc = readOffice(buf, name);
+      const doc = readOffice(buf, name, { images: image });
       const text = cut(doc.text, Math.min(LIMITS.textChars, textBudget));
       textBudget -= text.length;
       // escaped like the text files, so that a document cannot close the tag
@@ -117,7 +118,7 @@ function cut(s, n) {
 }
 
 // ---------- Office (Open XML) ----------
-function readOffice(buf, name) {
+function readOffice(buf, name, { images: withImages = true } = {}) {
   let entries;
   const wanted = p => /^(word\/document\.xml|ppt\/presentation\.xml|ppt\/_rels\/presentation\.xml\.rels|ppt\/slides\/slide\d+\.xml|ppt\/slides\/_rels\/slide\d+\.xml\.rels|xl\/workbook\.xml|xl\/_rels\/workbook\.xml\.rels|xl\/sharedStrings\.xml|xl\/worksheets\/sheet\d+\.xml|(word|ppt|xl)\/media\/[^/]+)$/.test(p);
   try {
@@ -146,9 +147,10 @@ function readOffice(buf, name) {
   for (const p of Object.keys(entries).filter(k => k.startsWith(out.prefix + 'media/')).sort(natural)) {
     const b = Buffer.from(entries[p]);
     const k = sniff(b);
-    if (!k || !IMAGE_TYPES[k]) skipped.push(`${p} (format)`);
+    if (k && IMAGE_TYPES[k] && b.length < 2048) continue; // icons, bullets
+    if (!withImages) skipped.push(`${p} (this model reads no images)`);
+    else if (!k || !IMAGE_TYPES[k]) skipped.push(`${p} (format)`);
     else if (b.length > LIMITS.imageBytes) skipped.push(`${p} (too large)`);
-    else if (b.length < 2048) continue; // icons, bullets
     else if (images.length >= LIMITS.officeImages) skipped.push(`${p} (limit)`);
     else images.push({ part: p, kind: k, data: b.toString('base64') });
   }
