@@ -580,3 +580,28 @@ test('official panel: the configuration script exists only when it is on', () =>
   assert.match(s, /\/ai\/official\?/);
   assert.doesNotMatch(s, /sk-|ANTHROPIC|apiKey: '[^s]/); // no key, only the placeholder name
 });
+
+// ---------- cost before sending (estimate) ----------
+import { estimateTokens } from './index.mjs';
+
+test('estimate: tokens from the content (PDF pages, images, CJK text) and the exact count on the Claude API', async () => {
+  const pdf = fixture('arch.pdf');
+  const r = readAttachments([pdf]);
+  const t = estimateTokens([{ role: 'user', content: [...r.blocks, { type: 'text', text: '構成図' }] }], r.meta, [pdf]);
+  assert.ok(t > 3000 + 2 * 1800 && t < 3000 + 2 * 1800 + 500, String(t)); // 2 pages
+  const many = Buffer.from('%PDF-1.4\n' + '1 0 obj << /Type /Page >> endobj\n'.repeat(60));
+  const big = { name: 'big.pdf', data: many.toString('base64') };
+  const rb = readAttachments([big]);
+  assert.equal(estimateTokens([{ role: 'user', content: rb.blocks }], rb.meta, [big]) - estimateTokens([{ role: 'user', content: rb.blocks }]), 60 * 1800);
+  assert.equal(estimateTokens([{ role: 'user', content: [{ type: 'image' }, { type: 'text', text: 'あいう' + 'x'.repeat(35) }] }]), 3000 + 1600 + 3 + 10);
+  // the Claude API counts exactly; Bedrock's InvokeModel cannot
+  const srv = await fakeServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ input_tokens: 1234 })); });
+  process.env.ANTHROPIC_API_KEY = 'sk-test';
+  try {
+    const p = await createClaudeProvider({ AI_BASE_URL: srv.url, AI_MAX_RETRIES: '0' });
+    assert.equal(await p.countTokens({ system: 'S', tools: TOOLS, messages: [{ role: 'user', content: 'x' }] }), 1234);
+    assert.match(srv.requests[0].url, /\/v1\/messages\/count_tokens/);
+  } finally { await srv.close(); }
+  const bedrock = await createClaudeProvider({ AWS_REGION: 'ap-northeast-1', AI_MODEL: 'jp.anthropic.claude-sonnet-4-6' }, { bedrock: true });
+  assert.equal(bedrock.countTokens, undefined);
+});

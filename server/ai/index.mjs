@@ -316,6 +316,43 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     }
   }
 
+  // ---------- POST /api/rooms/:room/ai/estimate: what a request would cost, before sending it ----------
+  // The same body as a run. Tokens: the provider's own count where it has one
+  // (the Claude API), else an estimate from the content (PDF pages, images,
+  // text); the cost is a range: reading everything once (written to the cache)
+  // up to several tool round trips that read it again from the cache.
+  const confirmUsd = Number(env.AI_CONFIRM_USD ?? 0.3);
+  async function estimate(req, res, { body }) {
+    const bad = checkRequest(body);
+    if (bad) return sendJson(res, bad === 'too_large' || bad === 'too_many_files' ? 413 : 400, { error: bad });
+    let attached;
+    try {
+      attached = readAttachments(body.attachments, { pdf: !provider.accepts || provider.accepts.pdf !== false,
+        image: !provider.accepts || provider.accepts.image !== false });
+    } catch (e) {
+      if (!(e instanceof AttachmentError)) throw e;
+      return sendJson(res, e.code === 'too_large' || e.code === 'image_too_large' ? 413 : 400, { error: e.code, file: e.file });
+    }
+    const messages = [firstMessage(body, 'x', attached.blocks)];
+    let tokens = null, exact = false;
+    if (typeof provider.countTokens === 'function') {
+      try { tokens = await provider.countTokens({ system: SYSTEM_PROMPT, tools: TOOLS, messages }); exact = tokens != null; } catch { tokens = null; }
+    }
+    if (tokens == null) tokens = estimateTokens(messages, attached.meta, body.attachments);
+    const p = price.price;
+    // input: reading it once (cache write) and again on up to six tool round trips
+    // (cache reads); output: 2k to 20k tokens, and up to 40k tokens of growing
+    // conversation (seen in real runs: a 51-page PDF cost $0.90). The question
+    // before sending is about the input part: the output hardly depends on the files.
+    const usd = p ? {
+      input: (tokens * p[2] + 6 * tokens * p[3]) / 1e6,
+      low: (tokens * p[2] + 2000 * p[1]) / 1e6,
+      // plus the conversation that grows on each round trip (tool calls and results, not cached)
+      high: (tokens * p[2] + 6 * tokens * p[3] + 40000 * p[0] + 20000 * p[1]) / 1e6,
+    } : null;
+    return sendJson(res, 200, { tokens, exact, usd, confirmUsd });
+  }
+
   // ---------- POST /api/rooms/:room/ai/official: draw.io's own AI panel (AI_OFFICIAL_PANEL=1) ----------
   // One model turn without tools; the answer (text, Mermaid or draw.io XML)
   // goes back in the OpenAI shape the panel reads ($.choices[0].message.content).
@@ -383,13 +420,38 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     config: () => ({ enabled: !!provider, provider: provider ? provider.name : null, model: provider ? provider.model : null,
       // the browser shows tokens and the estimated cost (priced: whether a list price is known)
       priced: !!price.price, ...(jpyPerUsd ? { jpyPerUsd } : {}), ...(official ? { officialPanel: true } : {}),
+      confirmUsd: Number(env.AI_CONFIRM_USD ?? 0.3),
       // what the browser may attach (checked again here)
       files: provider ? { max: LIMITS.files, totalBytes: LIMITS.totalBytes, imageBytes: LIMITS.imageBytes,
         pdf: !provider.accepts || provider.accepts.pdf !== false,
         image: !provider.accepts || provider.accepts.image !== false } : null }),
     chat: async room => (await chatOf(room)).slice(-100),
-    run, report, onLeave, officialRun,
+    run, report, onLeave, officialRun, estimate,
   };
+}
+
+// Tokens of a request without asking the provider: the system prompt and
+// tools (about 3,000), text (CJK about one token per character, else about
+// 3.5 characters per token), a PDF page about 1,800 (Claude reads its text
+// and an image of it; 51 pages measured 93k), an image about 1,600.
+export function estimateTokens(messages, meta = [], raw = []) {
+  let t = 3000;
+  const text = s => {
+    const cjk = (s.match(/[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]/g) || []).length;
+    return cjk + Math.ceil((s.length - cjk) / 3.5);
+  };
+  for (const m of messages) for (const b of m.content) {
+    if (b.type === 'text') t += text(b.text);
+    else if (b.type === 'image') t += 1600;
+  }
+  meta.forEach((a, i) => {
+    if (a.kind !== 'pdf') return;
+    const bytes = Buffer.from((raw[i] && raw[i].data) || '', 'base64').toString('latin1');
+    const pages = (bytes.match(/\/Type\s*\/Page(?![s\w])/g) || []).length ||
+      Math.max(0, ...[...bytes.matchAll(/\/Count\s+(\d+)/g)].map(m => Number(m[1]))) || Math.ceil(a.bytes / 90_000);
+    t += pages * 1800;
+  });
+  return t;
 }
 
 function sendJson(res, status, body) {

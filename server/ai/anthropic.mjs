@@ -64,6 +64,12 @@ export async function createClaudeProvider(env, { bedrock = false, foundry = fal
     model,
     accepts: { image: true, pdf: true },
     endpoint, // bedrock only: 'mantle' or 'invoke'
+    // the exact input tokens of a request (the Claude API and Foundry; Bedrock's
+    // InvokeModel has no such operation, so it is left out there)
+    ...(bedrock ? {} : { async countTokens({ system, tools, messages }) {
+      const r = await client.messages.countTokens({ model, system, ...(tools.length ? { tools } : {}), messages });
+      return typeof r.input_tokens === 'number' ? r.input_tokens : null;
+    } }),
     async turn({ system, tools, messages, signal, onText }) {
       const params = {
         model,

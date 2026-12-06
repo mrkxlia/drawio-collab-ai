@@ -292,7 +292,7 @@ test('one run per room, stop, viewers, other origins; the API key never reaches 
     headers: { Origin: BASE } })).status()).toBe(403);
 
   const cfg = await (await request.get(`${BASE}/api/config`)).json();
-  expect(cfg.ai).toEqual({ enabled: true, provider: 'mock', model: 'mock', priced: true, jpyPerUsd: 150,
+  expect(cfg.ai).toEqual({ enabled: true, provider: 'mock', model: 'mock', priced: true, jpyPerUsd: 150, confirmUsd: 0.3,
     files: { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true, image: true } });
   for (const s of seen) expect(s).not.toContain(SECRET);
   expect(seen.length).toBeGreaterThan(5);
@@ -384,6 +384,43 @@ test('attached documents: Office files are read on the server, images are shrunk
   expect(rec.attachments[0].sha256).toMatch(/^[0-9a-f]{64}$/);
   expect(JSON.stringify(rec)).not.toContain('Web-1');
   await closeAll([A, B]);
+});
+
+test('a large attachment: the cost is estimated and asked before sending; the status shows the elapsed time', async ({ browser, request }) => {
+  await script(request, '_default', [{ text: '読みました。', delay: 2500 }]);
+  const room = uniqueRoom('ai-estimate');
+  const A = await openUser(browser, room, 'alice');
+  await A.page.click('#aiBtn');
+  // looks like a 60-page PDF: about 111k tokens; reading it once and on six round trips is more than $0.3
+  const pdf = Buffer.from('%PDF-1.4\n' + '1 0 obj << /Type /Page >> endobj\n'.repeat(60));
+  await A.page.setInputFiles('#aiFile', [{ name: 'big.pdf', mimeType: 'application/pdf', buffer: pdf }]);
+  await expect(A.page.locator('#aiFiles li')).toHaveCount(1);
+  let asked = null;
+  A.page.once('dialog', d => { asked = d.message(); d.dismiss(); });
+  await A.page.click('#aiSend');
+  await expect.poll(() => asked).toMatch(/入力が 約 11\d\.\dk トークン[\s\S]*料金の目安は \$0\.\d+（約 \d+ 円） 〜 \$\d\.\d+（約 \d+ 円）/);
+  // cancelled: nothing was sent, the file stays
+  await expect(A.page.locator('#aiLog li.ai-run')).toHaveCount(0);
+  await expect(A.page.locator('#aiFiles li')).toHaveCount(1);
+  // the estimate on its own
+  const est = await (await request.post(`${BASE}/api/rooms/${room}/ai/estimate?name=x`, { headers: { Origin: BASE },
+    data: { prompt: 'x', context: { text: '', ids: {}, selection: [], pageName: 'p' }, attachments: [{ name: 'big.pdf', data: pdf.toString('base64') }] } })).json();
+  expect(est).toMatchObject({ exact: false, confirmUsd: 0.3 });
+  expect(est.tokens).toBeGreaterThan(110_000);
+  expect(est.usd.low).toBeLessThan(est.usd.high);
+  // accepted: sent, and the status counts the seconds while it waits
+  A.page.once('dialog', d => d.accept());
+  await A.page.click('#aiSend');
+  await expect(lastRun(A).locator('.ai-status')).toContainText(/秒）/);
+  await expect(lastRun(A).locator('.ai-answer .text')).toHaveText('読みました。', { timeout: 15_000 });
+  await expect(lastRun(A).locator('.ai-status')).not.toContainText('秒）');
+  // a small attachment is sent without asking
+  await A.page.setInputFiles('#aiFile', [{ name: 'arch.png', mimeType: 'image/png', buffer: fs.readFileSync(FIX + 'arch.png') }]);
+  A.page.once('dialog', d => { throw new Error('asked for a small file: ' + d.message()); });
+  await A.page.click('#aiSend');
+  await expect(A.page.locator('#aiLog li.ai-run')).toHaveCount(2);
+  await script(request, '_default', []);
+  await closeAll([A]);
 });
 
 test('link mode: view links read the chat but cannot ask, edit links can', async ({ browser, request }) => {

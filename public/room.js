@@ -284,7 +284,7 @@
   };
   let aiFileLimits = { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true };
   let aiFiles = []; // { name, bytes, data (base64) }
-  let aiPriced = false, aiJpyPerUsd = null; // from /api/config
+  let aiPriced = false, aiJpyPerUsd = null, aiConfirmUsd = 0.3; // from /api/config
 
   try {
     const cfg = await fetch('/api/config', { cache: 'no-store' }).then(r => r.json());
@@ -295,6 +295,7 @@
       if (cfg.ai.files) aiFileLimits = cfg.ai.files;
       aiPriced = !!cfg.ai.priced;
       aiJpyPerUsd = cfg.ai.jpyPerUsd || null;
+      if (typeof cfg.ai.confirmUsd === 'number') aiConfirmUsd = cfg.ai.confirmUsd;
     }
   } catch { /* no AI */ }
 
@@ -395,6 +396,7 @@
   const setStatus = (r, t, kind = '') => {
     const s = r.el.querySelector('.ai-status');
     s.textContent = t;
+    s.dataset.base = t; // the elapsed-time ticker appends to this
     s.dataset.kind = kind;
     scrollChat();
   };
@@ -530,16 +532,41 @@
       if (q1) history.push({ name: r.el.querySelector('.ai-ask .who').textContent, text: q1.slice(0, 1000) });
       if (a1) history.push({ name: 'AI', text: a1.slice(0, 1000) });
     }
+    const body = { prompt, sid: mySid, history: history.slice(-6),
+      context: { text: ctx.text, ids: ctx.ids, selection: ctx.selection, pageName: ctx.pageName },
+      ...(files.length ? { attachments: files.map(f => ({ name: f.name, data: f.data })) } : {}) };
+    // large requests (attachments, a big diagram): show what it would cost first,
+    // and ask before sending when it may cost more than AI_CONFIRM_USD
+    if (files.length || ctx.text.length > 100_000) {
+      $('aiSend').disabled = true;
+      try {
+        const res = await fetch(`/api/rooms/${room}/ai/estimate?${q({ name })}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const est = res.ok ? await res.json() : null;
+        if (est && est.usd && est.usd.input >= (est.confirmUsd ?? aiConfirmUsd)) {
+          const tokText = (est.exact ? '' : '約 ') + tok(est.tokens);
+          if (!confirm(`この依頼は、資料と図で入力が ${tokText} トークンあります。\n料金の目安は ${money(est.usd.low).replace('約 ', '')} 〜 ${money(est.usd.high).replace('約 ', '')} です（AI が何回やり取りするかで変わります）。\n\n送りますか？（ページを減らした資料にすると安くなります）`)) return;
+        }
+      } catch { /* no estimate: send as usual */ } finally {
+        $('aiSend').disabled = false;
+      }
+    }
     aiCtrl = new AbortController();
     $('aiSend').disabled = true;
     $('aiStop').hidden = false;
     let run = null;
+    // the elapsed time on the status line, so that a long model call does not look frozen
+    const started = Date.now();
+    const ticker = setInterval(() => {
+      const r = run && aiRuns.get(run);
+      if (!r || !r.el || r.state !== 'running') return;
+      const st = r.el.querySelector('.ai-status');
+      if (st.dataset.base) st.textContent = `${st.dataset.base}（${Math.round((Date.now() - started) / 1000)} 秒）`;
+    }, 1000);
     try {
       const res = await fetch(`/api/rooms/${room}/ai?${q({ name })}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: aiCtrl.signal,
-        body: JSON.stringify({ prompt, sid: mySid, history: history.slice(-6),
-          context: { text: ctx.text, ids: ctx.ids, selection: ctx.selection, pageName: ctx.pageName },
-          ...(files.length ? { attachments: files.map(f => ({ name: f.name, data: f.data })) } : {}) }),
+        body: JSON.stringify(body),
       });
       if (res.status === 409) {
         const b = await res.json().catch(() => ({}));
@@ -597,6 +624,7 @@
       if (run && aiRuns.get(run)) setStatus(aiRuns.get(run), err.name === 'AbortError' ? AI_ERRORS.aborted : AI_ERRORS.connection, 'warn');
       else if (err.name !== 'AbortError') toast(AI_ERRORS.connection, [], 'warn');
     } finally {
+      clearInterval(ticker);
       aiCtrl = null;
       $('aiSend').disabled = false;
       $('aiStop').hidden = true;
