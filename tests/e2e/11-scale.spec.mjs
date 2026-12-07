@@ -181,8 +181,8 @@ test(`${USERS} users (half on a ${DELAY_MS} ms link) and ${BOTS} bots edit toget
     for (const u of users) {
       expect(u.errors, u.name + ' page errors').toEqual([]);
       const info = await u.frame.evaluate(() => ({ resyncs: window.__collab.resyncs || 0, editErrors: window.__editErrors || 0,
-        pageRootErrors: window.__collab.pageRootErrors || 0 }));
-      expect(info, u.name).toEqual({ resyncs: 0, editErrors: 0, pageRootErrors: 0 });
+        pageRootErrors: window.__collab.pageRootErrors || 0, missed: window.__collab.missed || 0, shadowErrors: window.__collab.shadowErrors || 0 }));
+      expect(info, u.name).toEqual({ resyncs: 0, editErrors: 0, pageRootErrors: 0, missed: 0, shadowErrors: 0 });
     }
     expect(st.mismatches).toBe(0);
     expect(st.invalid).toBe(0);

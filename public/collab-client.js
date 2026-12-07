@@ -105,7 +105,7 @@
     var idle = false;         // disconnected because nobody used this tab
     var failures = 0;         // connection attempts that failed in a row
     var PROTOCOL = 4;         // must match COLLAB_PROTOCOL in server.mjs
-    var checkTimer = null;
+    var idleTimer = null, idleDeadline = 0, checkDue = false;
 
     api.ui = ui;
 
@@ -202,16 +202,49 @@
       return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
     }
 
-    // Divergence check (CryptPad detects "browser fights" in the same spirit):
-    // when idle, report a hash of the confirmed state at lastSeq. Every client
-    // must have the same hash for the same seq; the server asks a client
-    // with a different hash to resync.
+    // ---------- checks when it gets quiet ----------
+    // Large diagrams: edits are sent and applied through the changed cells only
+    // (see "changed cells" and applyDirect). What that could miss is found here,
+    // with the whole document, 1 s after the last change (at most 5 s after the
+    // first one while people keep editing):
+    //  1. editor = shadow: an edit that did not go through the model is sent
+    //  2. shadow = confirmed when nothing is pending, else the editor is redrawn
+    //     from confirmed
+    //  3. divergence between clients (CryptPad detects "browser fights" in the
+    //     same spirit): report a hash of the confirmed state at lastSeq. Every
+    //     client must have the same hash for the same seq; the server asks a
+    //     client with a different hash to resync.
+    function scheduleIdle() {
+      var now = Date.now();
+      if (!idleTimer) idleDeadline = now + 5000;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(onIdle, Math.max(0, Math.min(1000, idleDeadline - now)));
+    }
     function scheduleCheck() {
-      clearTimeout(checkTimer);
-      checkTimer = setTimeout(function () {
-        if (!ready || !confirmed) return;
-        send({ t: 'check', seq: lastSeq, h: hash(canonicalOf(confirmed, confirmedAttrs)) });
-      }, 1000);
+      checkDue = true;
+      scheduleIdle();
+    }
+    function onIdle() {
+      idleTimer = null;
+      if (!ready || !confirmed) return;
+      if (graph.isMouseDown) { scheduleIdle(); return; } // not in the middle of a drag
+      if (!api.viewOnly) {
+        flushLocal();
+        if (!mxUtils.isEmptyObject(ui.diffPages(shadow, ui.pages))) {
+          api.missed = (api.missed || 0) + 1;
+          dirtyAll = true;
+          flushLocal();
+        }
+      }
+      if (!checkDue) return;
+      var state = canonicalOf(confirmed, confirmedAttrs);
+      if (!pending.length && canonicalOf(shadow, shadowAttrs) !== state) {
+        api.shadowErrors = (api.shadowErrors || 0) + 1;
+        console.warn('collab: local copy differs from the confirmed state, redrawing');
+        render();
+      }
+      checkDue = false;
+      send({ t: 'check', seq: lastSeq, h: hash(state) });
     }
 
     // Throws away the local confirmed state and reloads it from the server.
@@ -253,9 +286,11 @@
       };
     }
 
-    // Applies an op to a page list and returns the new list.
-    function applyToPages(pages, op) {
-      var diff = JSON.parse(JSON.stringify(op.diff));
+    function copy(o) { return JSON.parse(JSON.stringify(o)); }
+
+    // The diff of an op for the given state: styles merged with the current ones.
+    function resolveDiff(pages, op) {
+      var diff = copy(op.diff);
       delete diff[EditorUi.DIFF_FILE];
       if (op.sb && diff[EditorUi.DIFF_UPDATE]) {
         var find = cellIndex(pages);
@@ -274,10 +309,15 @@
           }
         }
       }
+      return diff;
+    }
+
+    // Applies an op to a page list and returns the new list.
+    function applyToPages(pages, op) {
       // markPages=true: flags patched pages so their cached XML is re-encoded
       // from the patched cells (otherwise a page inserted into the editor
       // later would carry its stale, pre-patch XML)
-      return ui.patchPages(pages, diff, true);
+      return ui.patchPages(pages, resolveDiff(pages, op), true);
     }
 
     function applyOp(op) {
@@ -296,8 +336,85 @@
       return { pages: pages, attrs: attrs };
     }
 
-    // Makes the editor show confirmed + pending.
+    // ---------- changed cells ----------
+    // Comparing or copying a whole diagram takes longer than everything else on
+    // large ones (4,500 shapes: 75 ms per comparison, 140 ms per copy). So the
+    // cells changed since the shadow are recorded from the model's events, and
+    // draw.io's diffPages compares only those in depth (its own realtime does
+    // the same); other pages are skipped. Anything unclear: the whole document.
+    var changedCells = Object.create(null); // page id -> { cell id: true }
+    var dirtyAll = true;
+    function markDirty(pageId, cellId) {
+      (changedCells[pageId] = changedCells[pageId] || Object.create(null))[cellId] = true;
+    }
+    function clearDirty() { changedCells = Object.create(null); dirtyAll = false; }
+    function recordChanges(edit) {
+      var pageId = currentPageId();
+      var changes = edit && edit.changes;
+      if (!changes || pageId == null) { dirtyAll = true; return; }
+      for (var i = 0; i < changes.length && !dirtyAll; i++) {
+        var cell = graph.getCellForChange(changes[i]);
+        if (cell && cell.id != null) markDirty(pageId, cell.id); else dirtyAll = true;
+      }
+    }
+    function diffFromShadow() {
+      if (dirtyAll) {
+        api.fullDiffs = (api.fullDiffs || 0) + 1;
+        return ui.diffPages(shadow, ui.pages);
+      }
+      var skip = Object.create(null);
+      ui.pages.forEach(function (p) { if (!changedCells[p.getId()]) skip[p.getId()] = true; });
+      return ui.diffPages(shadow, ui.pages, skip, changedCells);
+    }
+
+    // What a diff does: the cells it touches, and whether it only sets
+    // attributes of existing cells; null if it does more than change cells.
+    var PLAIN = { value: 1, xmlValue: 1, style: 1, geometry: 1, visible: 1, collapsed: 1 };
+    function effect(diff) {
+      var upd = diff[EditorUi.DIFF_UPDATE];
+      for (var k in diff) if (k !== EditorUi.DIFF_UPDATE) return null;
+      var e = { cells: Object.create(null), plain: true, removes: false };
+      for (var pid in upd) {
+        for (var a in upd[pid]) if (a !== 'cells') return null;
+        var c = upd[pid].cells || {};
+        (c[EditorUi.DIFF_INSERT] || []).forEach(function (j) { e.cells[pid + '/' + j.id] = true; e.plain = false; });
+        (c[EditorUi.DIFF_REMOVE] || []).forEach(function (id) { e.cells[pid + '/' + id] = true; e.plain = false; e.removes = true; });
+        for (var id in c[EditorUi.DIFF_UPDATE] || {}) {
+          e.cells[pid + '/' + id] = true;
+          for (var key in c[EditorUi.DIFF_UPDATE][id]) if (!PLAIN[key]) e.plain = false;
+        }
+      }
+      return e;
+    }
+    // May the remote diff be put on top of the own pending ops, although the
+    // server ordered it before them? Only if the order makes no difference:
+    // different cells, and at least one side only sets attributes (two
+    // insertions or moves may compete for a place; a removal may take a cell
+    // with it that a pending op changes).
+    function independent(diff) {
+      var r = effect(diff);
+      return !!r && pending.every(function (p) {
+        var o = effect(p.diff);
+        if (!o || !(r.plain || (o.plain && !r.removes))) return false;
+        for (var k in r.cells) if (o.cells[k]) return false;
+        return true;
+      });
+    }
+
+    // The quick way to show a remote op: the editor equals the shadow (local
+    // edits were just flushed), so the same diff goes into both.
+    function applyDirect(diff) {
+      api.direct = (api.direct || 0) + 1;
+      shadow = ui.patchPages(shadow, copy(diff), true);
+      applying = true;
+      try { file.patch([copy(diff)], null, false); } finally { applying = false; }
+      repairEdges(diff);
+      scheduleReactiveFlush();
+    }
+
+    // Makes the editor show confirmed + pending (any case; whole document).
     function render() {
+      api.renders = (api.renders || 0) + 1;
       var local = localState();
       var diff = ui.diffPages(ui.pages, local.pages);
       var f = diffAttrs(readAttrs(ui.fileNode), local.attrs);
@@ -322,6 +439,7 @@
       // not a copy of the editor.
       shadow = local.pages;
       shadowAttrs = local.attrs;
+      dirtyAll = true;
       repairEdges(diff);
       if (ready) scheduleReactiveFlush();
     }
@@ -336,16 +454,22 @@
       ui.pages.forEach(function (page) {
         if (page === ui.currentPage || ids.indexOf(page.getId()) >= 0) {
           ui.updatePageRoot(page);
-          if (file.repairUnrenderableEdges(page)) api.repairs = (api.repairs || 0) + 1;
+          var repaired = Object.create(null);
+          if (file.repairUnrenderableEdges(page, repaired)) {
+            api.repairs = (api.repairs || 0) + 1;
+            for (var id in repaired) markDirty(page.getId(), id);
+          }
         }
       });
     }
 
     function scheduleReactiveFlush() {
-      if (!mxUtils.isEmptyObject(ui.diffPages(shadow, ui.pages)) ||
+      if (!mxUtils.isEmptyObject(diffFromShadow()) ||
           diffAttrs(shadowAttrs, readAttrs(ui.fileNode))) {
         api.reactive = (api.reactive || 0) + 1;
         if (!flushTimer) flushTimer = setTimeout(flushLocal, 30);
+      } else {
+        clearDirty();
       }
     }
 
@@ -360,12 +484,12 @@
         api.pageRootErrors = (api.pageRootErrors || 0) + 1;
         console.warn('collab: page root out of sync, change not sent');
       }
-      var diff = ui.diffPages(shadow, ui.pages);
+      var diff = diffFromShadow();
       var attrs = readAttrs(ui.fileNode);
       var f = diffAttrs(shadowAttrs, attrs);
       if (f) diff[EditorUi.DIFF_FILE] = f;
-      if (mxUtils.isEmptyObject(diff)) return;
-      var op = { id: clientId + ':' + (++opCounter), diff: JSON.parse(JSON.stringify(diff)) };
+      if (mxUtils.isEmptyObject(diff)) { clearDirty(); return; }
+      var op = { id: clientId + ':' + (++opCounter), diff: copy(diff) };
       // base styles for the style merge
       var sb = null, find = cellIndex(shadow);
       var upd = diff[EditorUi.DIFF_UPDATE] || {};
@@ -381,11 +505,26 @@
         }
       }
       if (sb) op.sb = sb;
-      shadow = clonePages();
-      shadowAttrs = attrs;
       pending.push(op);
-      sendOp(op);
+      sendOp(op); // first: the others need not wait for the local bookkeeping
+      advanceShadow(op.diff);
+      shadowAttrs = attrs;
+      clearDirty();
       emit();
+    }
+
+    // The shadow becomes what the editor shows: by the diff just taken, or by a
+    // copy of the editor if the diff does more than change cells or does not
+    // lead to the same state.
+    function advanceShadow(diff) {
+      if (effect(diff)) {
+        try {
+          shadow = ui.patchPages(shadow, copy(diff), true);
+          if (mxUtils.isEmptyObject(diffFromShadow())) return;
+        } catch (e) { console.warn('collab: shadow patch failed', e); }
+        api.shadowCopies = (api.shadowCopies || 0) + 1;
+      }
+      shadow = clonePages();
     }
 
     function sendOp(op) {
@@ -398,11 +537,19 @@
       if (applying || !ready) return;
       if (!flushTimer) flushTimer = setTimeout(flushLocal, 30);
     }
-    model.addListener(mxEvent.CHANGE, scheduleFlush);
+    model.addListener(mxEvent.CHANGE, function (sender, evt) {
+      recordChanges(evt.getProperty('edit'));
+      scheduleFlush();
+      if (ready) scheduleIdle();
+    });
+    // a patch by someone else (restored version, AI proposal) may change pages
+    // that are not shown, without events of the model
+    ui.editor.addListener('pagesPatched', function () { if (!applying) dirtyAll = true; });
     // File variables and page groups change the file node, not the model.
     var fileChanged = file.fileChanged;
     file.fileChanged = function () {
       var r = fileChanged.apply(this, arguments);
+      dirtyAll = true;
       scheduleFlush();
       return r;
     };
@@ -594,10 +741,13 @@
     function onOp(msg) {
       if (msg.seq <= lastSeq) return; // already have it
       flushLocal();
-      var before = touchedBefore();
+      // a viewer's editor must show the shared state only (its edits are not sent)
+      var clean = !api.viewOnly || mxUtils.isEmptyObject(diffFromShadow());
+      var diff = clean && independent(msg.diff) ? resolveDiff(confirmed, msg) : null;
+      var before = diff ? null : touchedBefore();
       applyOp(msg);
       lastSeq = msg.seq;
-      render();
+      if (diff) applyDirect(diff); else render();
       reportLost(before);
       refreshOverlays();
       scheduleCheck();
@@ -807,7 +957,7 @@
 
     // A batch of the latest cursor positions (the server sends one every 50 ms);
     // drawn once per animation frame.
-    var cursorFrame = null, dirty = {};
+    var cursorFrame = null, movedCursors = {};
     function onCursors(list) {
       if (!Array.isArray(list)) return;
       list.forEach(function (msg) {
@@ -815,13 +965,13 @@
         var r = remote(msg);
         if (msg.hide) { r.x = null; } else { r.page = msg.page; r.x = msg.x; r.y = msg.y; }
         api.cursors[msg.sid] = { name: msg.name, page: r.page, x: r.x, y: r.y };
-        dirty[msg.sid] = r;
+        movedCursors[msg.sid] = r;
       });
       if (!cursorFrame) {
         cursorFrame = requestAnimationFrame(function () {
           cursorFrame = null;
-          for (var sid in dirty) if (remotes[sid] === dirty[sid]) placeCursor(dirty[sid]);
-          dirty = {};
+          for (var sid in movedCursors) if (remotes[sid] === movedCursors[sid]) placeCursor(movedCursors[sid]);
+          movedCursors = {};
         });
       }
     }

@@ -45,6 +45,13 @@ test(`three users make random edits for ${DURATION_MS / 1000}s and converge`, as
   await users[0].page.waitForTimeout(1500);
   expect((await testHook(request, `/__test/state?room=${room}`)).mismatches).toBe(0);
   for (const u of users) expect(await u.frame.evaluate(() => window.__collab.resyncs || 0)).toBe(0);
+  // the quick way (changed cells only) was used and missed nothing
+  for (const u of users) {
+    const c = await u.frame.evaluate(() => { const a = window.__collab; return { direct: a.direct || 0, renders: a.renders, missed: a.missed || 0, shadowErrors: a.shadowErrors || 0, copies: a.shadowCopies || 0 }; });
+    console.log(`stress ${u.name}: ${JSON.stringify(c)}`);
+    expect(c.direct).toBeGreaterThan(0);
+    expect({ missed: c.missed, shadowErrors: c.shadowErrors }).toEqual({ missed: 0, shadowErrors: 0 });
+  }
   // no op storm: once idle, nobody keeps sending (reactive changes settle)
   const seq1 = (await testHook(request, `/__test/state?room=${room}`)).seq;
   await users[0].page.waitForTimeout(3000);

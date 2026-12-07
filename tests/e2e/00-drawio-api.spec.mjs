@@ -2,7 +2,7 @@
 // public/collab-ai.js, public/collab-route.js, scripts/build-shapes.mjs). draw.io does not promise
 // them to stay: after an upgrade this test names what is gone, before the
 // behaviour tests fail in less obvious ways. Keep the list in step with the
-// code (README "draw.io のバージョンアップ").
+// code (docs/UPGRADE.md).
 import { test, expect } from '@playwright/test';
 import { uniqueRoom, openUser, closeAll } from './helpers.mjs';
 
@@ -11,6 +11,7 @@ const API = {
   'Draw.loadPlugin': 'function', 'EditorUi.VERSION': 'string',
   // pages and diffs (sync)
   'EditorUi.DIFF_INSERT': 'string', 'EditorUi.DIFF_REMOVE': 'string', 'EditorUi.DIFF_UPDATE': 'string', 'EditorUi.DIFF_FILE': 'string',
+  'mxGraph.prototype.getCellForChange': 'function', // changed cells (14-large checks what diffPages does with them)
   'EditorUi.prototype.diffPages': 'function', 'EditorUi.prototype.patchPages': 'function', 'EditorUi.prototype.clonePages': 'function',
   'EditorUi.prototype.getPagesForXml': 'function', 'EditorUi.prototype.getXmlForPages': 'function', 'EditorUi.prototype.getXmlFileData': 'function',
   'EditorUi.prototype.updatePageRoot': 'function', 'EditorUi.prototype.getPageById': 'function', 'EditorUi.prototype.selectPage': 'function',
