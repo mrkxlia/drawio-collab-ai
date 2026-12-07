@@ -31,6 +31,8 @@ server.mjs … ルームごとに op に連番を振って全員に中継
 
 編集のたびに図全体を比べたり複製したりすると遅いので、変わった図形だけを比べて送り、届いた差分はそのまま画面に当てます。自分の未確定の変更と順番が関係する場合だけ、確定状態から作り直します。見落としがないかは、手が止まったときに図全体で点検します（[ADR 0025](adr/0025-large-diagrams.md)）。
 
+大きなページを開くときは、先に編集できるようにして、図形は見えているところから少しずつ描きます（[ADR 0026](adr/0026-open-large-pages.md)）。
+
 ## 永続化
 
 サーバーは連番を振った op を `DATA_DIR/oplog/<room>.jsonl` に追記し（中継は待たない）、スナップショットを保存できた時点でそれ以前の op をログから消します。起動時は「保存済みスナップショット＋その後の op」から部屋を復元するので、連番も続きから振られ、再接続したクライアントは差分だけを受け取ります。
@@ -65,6 +67,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | `server/ai/official.mjs` | draw.io 本体の AI パネルの中継：設定（PreConfig.js の後ろに付ける）、受け付けるシステムプロンプト、出力の検査 |
 | `server/ai/office.mjs` | Office → PDF の変換コンテナ（Gotenberg）とのやり取り |
 | `server/ai/documents.mjs` / `pdf.mjs` | PDF の読み方（全ページの文字、スキャンの判定、`view_pages` の道具）／PDF.js での文字の抽出とページの画像化 |
+| `server/ai/limits.mjs` | AI の 1 日の利用上限（全体と 1 人ごと） |
 | `server/ai/pricing.mjs` / `converse.mjs` | 料金の見積もり（Claude の単価の表と `AI_PRICE`）／Bedrock の Converse API（Claude 以外のモデル） |
 | `server/ai/attachments.mjs` | 添付した資料を AI に渡す形にする（画像・PDF はそのまま、Word / PowerPoint / Excel は文字と図形の位置に、テキストはそのまま。種類はファイルの中身で判定） |
 
@@ -77,6 +80,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | `public/room.html` / `room.js` / `app.css` | 埋め込み親ページ（接続状態、参加者と追従、共有、版の履歴、通知、ダウンロード） |
 | `public/index.html` / `lobby.js` | 入口（ルームを開く／新しい図を作成） |
 | `public/collab-ai.js` | draw.io 内：AI に渡す図の簡約表記（短い ID）、提案のプレビュー、全員の画面での枠表示、承認後の適用（同時編集との突き合わせ）、提案の線の自動配線と「線を整える」 |
+| `public/collab-lazy.js` | 大きなページを開くとき、図形を少しずつ描く（先に編集できるようにする） |
 | `public/collab-route.js` | 線の自動配線：図形と他の線を避ける直交の経路（格子上の A*）。draw.io に依存しない関数で、単体テスト `server/route.test.mjs` |
 
 ### スクリプト・配備

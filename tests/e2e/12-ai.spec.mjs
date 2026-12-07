@@ -626,3 +626,33 @@ test("draw.io's own AI panel through the server (AI_OFFICIAL_PANEL=1): no key in
   await closeAll([A, B, V]);
 });
 
+test('daily limit: refused before the model is called, the request stays, it works again afterwards', async ({ browser, request }) => {
+  const room = uniqueRoom('ai-limit');
+  const A = await openUser(browser, room, 'alice');
+  await script(request, 'lim', [{ text: '上限のテストの答え' }]);
+  const before = await (await request.get(`${BASE}/__test/ai-limits`)).json();
+  expect([before.all, before.user]).toEqual([10, 3]); // the defaults
+  try {
+    await request.post(`${BASE}/__test/ai-limits?user=0.000001`);
+    await request.post(`${BASE}/__test/ai-limits?all=0`);
+    await ask(A, '[[mock:lim]] 一回目');   // reaches the limit (if nothing was spent yet)
+    await A.page.waitForTimeout(1000);
+    const runs = await A.page.locator('#aiLog li.ai-run').count();
+    await A.page.locator('#aiInput').fill('[[mock:lim]] 二回目');
+    await A.page.locator('#aiSend').click();
+    await expect(A.page.getByText('AI の今日の利用上限（1 人ぶん）に達しました').last()).toBeVisible();
+    await expect(A.page.locator('#aiInput')).toHaveValue('[[mock:lim]] 二回目');
+    expect(await A.page.locator('#aiLog li.ai-run').count()).toBe(runs);
+    // another name is the same person; a forged X-Forwarded-For does not help
+    const body = { prompt: 'x', context: { text: '', ids: {}, pageName: 'P' } };
+    const r = await request.post(`${BASE}/api/rooms/other-${room}/ai?name=mallory`, { data: body, headers: { Origin: BASE, 'X-Forwarded-For': '9.9.9.9' } });
+    expect(r.status()).toBe(429);
+    expect((await r.json()).resetAt).toBeGreaterThan(Date.now());
+  } finally {
+    await request.post(`${BASE}/__test/ai-limits?all=${before.all}&user=${before.user}`);
+  }
+  await A.page.locator('#aiSend').click();
+  await expect(lastRun(A).locator('.ai-answer .text')).toContainText('上限のテストの答え');
+  expect((await (await request.get(`${BASE}/__test/ai-limits`)).json()).held).toBeLessThan(1e-6);
+  await closeAll([A]);
+});

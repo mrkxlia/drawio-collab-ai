@@ -28,7 +28,9 @@ AI の使い方は [docs/AI.md](docs/AI.md) にあります。
 
 ## 始め方
 
-### Docker
+### Docker で動かす（おすすめ）
+
+必要なのは Docker（Compose 付き）だけです。Node.js を入れる必要はありません。
 
 ```bash
 git clone https://github.com/mrkxlia/drawio-collab-ai.git
@@ -40,9 +42,9 @@ http://localhost:8080 を開き、ルーム名と表示名を入れます。別�
 
 初回は、draw.io（約 140MB）と Office の変換コンテナ（約 2.2GB）を取得します。変換コンテナが不要なら `docker compose up -d --build --no-deps drawio-collab` で起動します。
 
-### Node.js
+### Docker を使わずに動かす
 
-Node.js 22.13 以上と git が必要です。
+Docker を使う人には不要な手順です。Node.js 22.13 以上と git が必要です。
 
 ```bash
 npm install
@@ -58,7 +60,7 @@ npm start
 ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-Node.js で動かすときは、環境変数として渡します。Bedrock など他の接続先は [docs/AI.md](docs/AI.md#使い始める) を見てください。
+Docker を使わないときは、環境変数として渡します。Bedrock など他の接続先は [docs/AI.md](docs/AI.md#使い始める) を見てください。
 
 ## 外部に公開する
 
@@ -69,7 +71,7 @@ Docker で動かして、外部に公開できます。ただし、**8080 番ポ
 | 自分の PC・信頼できる社内 LAN | そのままで可 |
 | インターネット | 前段に HTTPS とログイン（Caddy など）＋ `ACCESS_MODE=link` |
 
-共有リンク方式（`ACCESS_MODE=link`）だけでは足りません。入口の画面に届く人は誰でも新しい部屋を作れ、そこで AI を使えるため、**AI の料金を他人に使われます**。
+共有リンク方式（`ACCESS_MODE=link`）だけでは足りません。入口の画面に届く人は誰でも新しい部屋を作れ、そこで AI を使えるため、**AI の料金を他人に使われます**（1 日の上限は既定で全体 $10）。
 
 Caddy を使った設定例は [docs/DEPLOY.md](docs/DEPLOY.md#外部に公開する) にあります。
 
@@ -90,8 +92,8 @@ Caddy を使った設定例は [docs/DEPLOY.md](docs/DEPLOY.md#外部に公開�
 ## 主な制限
 
 - サーバーは 1 台だけで動かします（複数台には未対応）
-- 大きな図では、部屋に入るのに時間がかかります（図形 4,500 個で約 6.5 秒。編集の反映は約 0.1〜0.2 秒）
-- AI の利用量に、利用者ごとの上限はありません
+- 大きな図では、部屋に入るのに時間がかかります（図形 4,500 個で、編集できるまで約 3.6 秒、全部描き終わるまで約 8 秒）
+- AI の 1 日の利用上限（既定は全体 $10・1 人 $3）は、料金の見積もりで数える目安です
 
 詳しくは[既知の制限](docs/ARCHITECTURE.md#既知の制限)と[本番化に必要なこと](docs/DEPLOY.md#本番化に必要なこと)を見てください。
 

@@ -14,6 +14,9 @@ services:
       AI_OFFICE_CONVERTER_URL: http://office-converter:3000
       # .env に書くと AI が有効になる（空なら無効）
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # AI の 1 日の利用上限（USD）。全体と 1 人ごと。0 で無効。.env で変えられる
+      AI_LIMIT_USD_DAY: ${AI_LIMIT_USD_DAY:-10}
+      AI_LIMIT_USD_DAY_USER: ${AI_LIMIT_USD_DAY_USER:-3}
     depends_on:
       - office-converter
     # STORAGE=graph と GRAPH_* を設定すると SharePoint に保存（未検証）

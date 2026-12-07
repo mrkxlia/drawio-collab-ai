@@ -16,6 +16,7 @@ import { SYSTEM_PROMPT, FACILITATION_PROMPT } from './prompt.mjs';
 import { Sessions, SESSION_TOOL, newSession, applySessionUpdate, sessionBlock } from './facilitation.mjs';
 import { checkAttachmentList, readAttachments, AttachmentError, LIMITS } from './attachments.mjs';
 import { priceFor, costOf } from './pricing.mjs';
+import { Limits } from './limits.mjs';
 import { preparePdfs, viewPages, VIEW_PAGES_TOOL, convertOffice } from './documents.mjs';
 import { officeConverter } from './office.mjs';
 import { pdfSupport } from './pdf.mjs';
@@ -59,6 +60,14 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     provider.accepts = { image: base.image !== false && want.includes('image'), pdf: base.pdf !== false && want.includes('pdf') };
   }
   const price = provider ? priceFor(provider.model, env) : { price: null, source: null };
+  // what the AI may cost per day (ADR 0027); a wrong setting turns the AI off, not the limit
+  let limits = null;
+  if (provider) {
+    try { limits = await new Limits(env, { dataDir, price: price.price, log }).load(); } catch (e) {
+      log('AI disabled:', e.message);
+      provider = null;
+    }
+  }
   // PDFs: as they are (Claude) or turned into page text and images here (any model)
   const pdfLib = await pdfSupport();
   // Office files also to PDF (slides and pages as images; old formats readable)
@@ -68,6 +77,11 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   const canTakePdf = !!provider && !pdfOff && (provider.accepts?.pdf !== false || pdfLib.text);
   const jpyPerUsd = Number(env.AI_JPY_PER_USD) > 0 ? Number(env.AI_JPY_PER_USD) : null;
   if (provider) log(`AI enabled: provider=${provider.name} model=${provider.model}${provider.endpoint ? ` endpoint=${provider.endpoint}` : ''} shapes=${shapeCount()} price=${price.price ? price.price.join('/') + ' USD/MTok (' + price.source + ')' : 'unknown'}`);
+  if (provider) {
+    const usd = n => (n ? '$' + n : 'none');
+    log(`AI limits per day: all=${usd(limits.all)} person=${usd(limits.user)}`);
+    if (!price.price && (limits.all || limits.user)) log('AI limits: the price of this model is not known, counting it as 3 USD (input) / 15 USD (output) per million tokens. Set AI_PRICE (0,0 for a free local model)');
+  }
 
   const maxSteps = Number(env.AI_MAX_STEPS || MAX_STEPS_DEFAULT);
   const auditPrompts = env.AI_AUDIT_PROMPTS !== '0';
@@ -201,10 +215,22 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     }
   }
 
+  // 429 after a daily limit was reached: { error: limit_all | limit_user, limit, resetAt }
+  function refuseLimit(room, user, key, r) {
+    if (!limits.firstRefusal(key, r.error)) return;
+    log('AI limit reached', r.error, r.limit + ' USD', room);
+    audit({ kind: 'limit', room, user: { sub: user.sub || null, name: String(user.name || 'guest').slice(0, 40) }, limit: r.error, usd: r.limit });
+  }
+  // a call that was cut off is billed by the provider although its usage never arrives
+  const chargeHeld = code => (code === 'aborted' || code === 'timeout' ? null : false);
+
   // ---------- POST /api/rooms/:room/ai ----------
   async function run(req, res, { room, user, body }) {
     const bad = checkRequest(body);
     if (bad) return sendJson(res, bad === 'too_large' || bad === 'too_many_files' ? 413 : 400, { error: bad });
+    const who = Limits.key(user);
+    const over = limits.reached(who);
+    if (over) { refuseLimit(room, user, who, over); return sendJson(res, 429, over); }
     const attached = await readFiles(res, body);
     if (!attached) return;
     // facilitation mode: a new session (facilitate: { goal }) or the open one of the room
@@ -222,9 +248,15 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       const other = runs.get(busy.get(room));
       return sendJson(res, 409, { error: 'busy', by: other ? other.name : null });
     }
+    const name = String(user.name || 'guest').slice(0, 40);
+    const messages = [firstMessage(body, name, attached.blocks, facilitating ? session : null)];
+    const tokens = estimateTokens(messages,
+      attached.meta.map(m => (m.kind === 'pdf' && m.reading && m.reading !== 'native' ? { ...m, kind: 'pdf-converted' } : m)), body.attachments);
+    // (again: others may have started while the files were read)
+    let held = limits.hold(who, tokens);
+    if (held.refused) { refuseLimit(room, user, who, held.refused); return sendJson(res, 429, held.refused); }
     const runId = crypto.randomBytes(9).toString('base64url');
     const token = crypto.randomBytes(18).toString('base64url');
-    const name = String(user.name || 'guest').slice(0, 40);
     busy.set(room, runId);
     runs.set(runId, { room, token, name, sid: body.sid || null, prompt: body.prompt, state: 'running', time: Date.now() });
 
@@ -243,10 +275,9 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
 
     const known = new Map(Object.entries(body.context.ids));
     const ops = [];
-    const messages = [firstMessage(body, name, attached.blocks, facilitating ? session : null)];
     const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     const toolCounts = {};
-    let finalText = '', outcome = 'ok', error = null, steps = 0, stop = null;
+    let finalText = '', outcome = 'ok', error = null, steps = 0, stop = null, limited = null;
 
     sse('start', { run: runId, token });
     await publish(room, { ev: 'start', run: runId, name, text: body.prompt, ...(files.length ? { files } : {}), ...(body.facilitate ? { facilitate: true } : {}) });
@@ -257,10 +288,24 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     }
     try {
       for (steps = 1; steps <= maxSteps; steps++) {
+        if (steps > 1) {
+          held = limits.hold(who, tokens);
+          if (held.refused) {
+            // reached while it was working: what is there so far is shown
+            limited = held.refused;
+            refuseLimit(room, user, who, limited);
+            if (ops.length || finalText) {
+              outcome = 'step_limit';
+              finalText += (finalText ? '\n\n' : '') + '（AI の 1 日の利用上限に達したため、途中で止めました）';
+            } else { outcome = 'error'; error = { code: limited.error, retryable: false }; }
+            break;
+          }
+        }
         const turn = await provider.turn({
           system, tools, messages, signal: ctrl.signal,
           onText: t => sse('text', { t }),
         });
+        held.done(turn.usage);
         for (const k in usage) usage[k] += turn.usage[k] || 0;
         // tokens (and the estimated cost) so far, while it runs
         sse('usage', { usage, usd: costOf(usage, price.price) });
@@ -339,6 +384,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       }
     } catch (e) {
       const c = provider.classify(e);
+      if (held.done) held.done(chargeHeld(c.code));
       outcome = c.code === 'aborted' ? 'aborted' : 'error';
       error = c;
       log('AI run failed', room, runId, c.code, typeof e.status === 'number' ? 'status=' + e.status : '');
@@ -379,7 +425,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     await audit({ kind: 'run', run: runId, room, user: { sub: user.sub || null, name }, provider: provider.name, model: provider.model,
       ...(auditPrompts ? { prompt: body.prompt } : {}), prompt_chars: body.prompt.length,
       prompt_sha256: crypto.createHash('sha256').update(body.prompt).digest('hex'),
-      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), ...(viewed ? { pages_viewed: viewed } : {}), steps: Math.min(steps, maxSteps), stop, usage, usd, ...(facilitating ? { facilitation: true } : {}), ...(layoutFound ? { layout_issues: layoutFound } : {}), tools: toolCounts, ops: counts, outcome,
+      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), ...(viewed ? { pages_viewed: viewed } : {}), steps: Math.min(steps, maxSteps), stop, usage, usd, ...(facilitating ? { facilitation: true } : {}), ...(layoutFound ? { layout_issues: layoutFound } : {}), ...(limited ? { limited: limited.error } : {}), tools: toolCounts, ops: counts, outcome,
       ...(error ? { error: error.code } : {}) });
     sse('done', {});
     open = false;
@@ -478,6 +524,12 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       const other = runs.get(busy.get(room));
       return panelError(res, 409, (other ? other.name + ' さんの' : '') + 'AI の依頼が実行中です。終わってから送ってください');
     }
+    const who = Limits.key(user);
+    const held = limits.hold(who, estimateTokens(r.messages));
+    if (held.refused) {
+      refuseLimit(room, user, who, held.refused);
+      return panelError(res, 429, held.refused.error === 'limit_all' ? 'AI の今日の利用上限（全体）に達しました' : 'AI の今日の利用上限（1 人ぶん）に達しました');
+    }
     const runId = crypto.randomBytes(9).toString('base64url');
     const name = String(user.name || 'guest').slice(0, 40);
     busy.set(room, runId);
@@ -492,11 +544,13 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       const ri = await roomInstr.get(room);
       const turn = await provider.turn({ system: r.system + instructionsBlock(admin.instructions, ri && ri.text), tools: [], messages: r.messages, signal: ctrl.signal });
       usage = { ...usage, ...turn.usage };
+      held.done(turn.usage);
       answer = turn.content.filter(b => b.type === 'text').map(b => b.text).join('');
       if (turn.stop === 'refusal') outcome = 'refused';
       blocked = checkOfficialAnswer(answer);
     } catch (e) {
       error = provider.classify(e);
+      held.done(chargeHeld(error.code));
       outcome = error.code === 'aborted' ? 'aborted' : 'error';
       log('AI panel run failed', room, runId, error.code);
     } finally {
@@ -568,6 +622,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       return sendJson(res, 200, { session: next });
     },
     run, report, onLeave, officialRun, estimate,
+    limits, // (test hook)
   };
 }
 

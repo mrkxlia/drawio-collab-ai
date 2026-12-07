@@ -52,7 +52,7 @@ docker compose up -d --build        # docker-compose.yml。データは名前付
 
 アプリ自身は http だけで、ログインもない。インターネットに出すときは、前段のプロキシで **HTTPS とログイン**を付け、8080 番は外に出さない。
 
-`ACCESS_MODE=link`（共有リンク）だけでは足りない。入口に届く人は誰でも `POST /api/rooms` で新しい部屋を作れ、その部屋で AI を使える（AI の利用量に上限はない）。
+`ACCESS_MODE=link`（共有リンク）だけでは足りない。入口に届く人は誰でも `POST /api/rooms` で新しい部屋を作れ、その部屋で AI を使える（1 日の上限は既定で全体 $10・1 人 $3。[CONFIGURATION.md](CONFIGURATION.md#ai料金の表示と上限)）。
 
 ### 例：Docker と Caddy
 
@@ -83,6 +83,7 @@ docker compose up -d --build        # docker-compose.yml。データは名前付
        ports: !reset []        # 8080 を外に出さない
        environment:
          ACCESS_MODE: link
+         TRUST_PROXY: 1        # AI の上限で、人を IP アドレスで見分ける
      caddy:
        image: caddy:2.11.9
        restart: unless-stopped
@@ -100,7 +101,7 @@ docker compose up -d --build        # docker-compose.yml。データは名前付
 
 - `ports` を残したまま ufw などで 8080 を閉じても、Docker が開けたポートには効かないことがある。上の例のように公開そのものをやめる
 - パスワードは全員共通。閲覧リンクを渡す相手にも要る。人ごとのログインが要るなら、下の ALB＋Cognito か、OIDC に対応したプロキシを前段に置く
-- パスワードを知っている人は誰でも AI を使える。API の提供元の側で利用額の上限を設定する
+- パスワードを知っている人は誰でも AI を使える。1 日の上限（`AI_LIMIT_USD_DAY`、`AI_LIMIT_USD_DAY_USER`）を見直し、API の提供元の側でも利用額の上限を設定する
 - draw.io の脆弱性に追従する（[UPGRADE.md](UPGRADE.md)）。未対応のレビュー指摘は [REVIEW.md](REVIEW.md) の「第 4 版」
 
 確かめたこと（2026-12-07、この PC、`localhost` と Caddy の自己署名の証明書）：パスワードなしでは画面・部屋の作成・WebSocket がすべて 401。パスワードありで、3 人（編集 2・閲覧 1）の同期と AI の応答（テスト用のモデル）が HTTPS 越しに動いた。本物のドメイン名と証明書では未確認。
@@ -149,7 +150,7 @@ Fargate のディスクはタスクを作り直すと消える。
 
 | 置き場所 | 消えるもの | 備考 |
 |---|---|---|
-| タスクのディスクのまま（今のひな形） | 配備・再起動のたびに、op ログ（最後の保存より後の編集。S3 なら最大数秒分）、AI のチャット・進行・部屋の AI への指示、`DATA_DIR` の監査ログ | 図と版の履歴は S3 に残る。監査ログは `AI_AUDIT_STDOUT=1` で CloudWatch Logs に残る |
+| タスクのディスクのまま（今のひな形） | 配備・再起動のたびに、op ログ（最後の保存より後の編集。S3 なら最大数秒分）、AI のチャット・進行・部屋の AI への指示、AI のその日の利用額（上限が 0 から数え直しになる）、`DATA_DIR` の監査ログ | 図と版の履歴は S3 に残る。監査ログは `AI_AUDIT_STDOUT=1` で CloudWatch Logs に残る |
 | EFS をマウント | なし | コードの変更なしで Docker と同じ動きになる。EFS の費用と設定が増える |
 
 ### 確かめること（最初の配備で）

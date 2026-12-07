@@ -27,6 +27,7 @@
 | `ROOM_SECRET` | 自動生成 | `link` モードのリンクの署名鍵。未設定なら `DATA_DIR/.room-secret` に生成。変えると配ったリンクがすべて無効になる |
 | `ALLOWED_ORIGINS` / `CSP_IMG_SRC` | ― | WebSocket を許可するオリジン／CSP で許可する画像の取得先 |
 | `MAX_CLIENTS_PER_ROOM` / `RATE_LIMIT_PER_SEC` / `RATE_LIMIT_BURST` | 50 / 100 / 500 | 部屋の人数上限と流量制限 |
+| `TRUST_PROXY` | 0（ALB の認証を使うときは 1） | 前段のプロキシの段数。Caddy や nginx の後ろなら `1`。AI の上限で人を見分けるために `X-Forwarded-For` を使う。プロキシなしで設定すると、アドレスを偽れる |
 | `TRUST_ALB_HEADERS` / `AWS_REGION` / `ALB_ARN` | ― | ALB+Cognito の認証結果を使う（[DEPLOY.md](DEPLOY.md)） |
 
 外部に公開するときの組み合わせは [DEPLOY.md](DEPLOY.md#外部に公開する) にあります。
@@ -67,11 +68,13 @@
 |---|---|---|
 | `AI_PRICE` | Claude は表から | 料金の単価（USD／100 万トークン）：`入力,出力[,キャッシュ書き込み,キャッシュ読み込み]`。表にないモデル（Nova・gpt-oss など）は、これを設定すると料金が出る |
 | `AI_JPY_PER_USD` | ― | 設定すると料金に円の目安も出す（例 `155`） |
+| `AI_LIMIT_USD_DAY` | 10 | AI の 1 日の利用上限（USD、サーバー全体の合計）。`0` で無効 |
+| `AI_LIMIT_USD_DAY_USER` | 3 | 1 人の 1 日の利用上限（USD）。`0` で無効。1 人は、ログインがあればその ID、なければ IP アドレスで見分ける。単価の分からないモデルは入力 $3・出力 $15 とみなす（無料のモデルは `AI_PRICE=0,0`） |
 | `AI_CONFIRM_USD` | 0.3 | 添付があるか図が大きい依頼は、送る前にトークン数と料金の目安を出す。資料と図の読み込み（往復での読み直しを含む）の目安がこの額（USD）以上なら、確認してから送る |
 | `AI_MAX_TOKENS` / `AI_MAX_STEPS` | 32000 / 8 | 1 回の出力の上限／1 依頼でのモデル呼び出し回数の上限 |
 | `AI_TIMEOUT_SEC` | 600 | 1 回のモデル呼び出しの上限（秒）。超えたら止めて「時間内に応答しませんでした」と出す |
 
-利用者ごと・日ごとの利用量の上限はありません（[ADR 0013](adr/0013-ai-room-chat-audit-limits.md)）。
+上限は料金の見積もり（定価）で数える目安です。超えると、AI を呼ぶ前に断ります。1 日は UTC の日付で、日本では朝 9 時に戻ります。詳しくは [ADR 0027](adr/0027-ai-daily-limits.md)。
 
 ## AI：指示・定型・画面
 

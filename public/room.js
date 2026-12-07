@@ -270,6 +270,8 @@
     upstream: 'AI 側でエラーが起きました。もう一度送ってください',
     bad_request: 'この依頼は処理できませんでした',
     unsupported_input: 'このモデルは添付した資料の種類（画像・PDF）を読めません',
+    limit_all: 'AI の今日の利用上限（全体）に達しました',
+    limit_user: 'AI の今日の利用上限（1 人ぶん）に達しました',
     timeout: 'AI が時間内に応答しませんでした。もう一度送るか、別のモデルを試してください',
   };
   // why the server refused attached files
@@ -713,6 +715,13 @@
       if (res.status === 409) {
         const b = await res.json().catch(() => ({}));
         toast(b.by ? `${b.by} さんの AI 依頼が実行中です。終わってから送ってください` : 'AI が実行中です', [], 'warn');
+        return;
+      }
+      if (res.status === 429) {
+        // a daily limit of this server; the request stays in the input field
+        const b = await res.json().catch(() => ({}));
+        const when = b.resetAt ? new Intl.DateTimeFormat('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(b.resetAt)) : null;
+        toast((AI_ERRORS[b.error] || AI_ERRORS.rate_limited) + (when ? `（$${b.limit}）。${when} から、また使えます` : ''), [], 'warn', 12000);
         return;
       }
       if (!res.ok) {

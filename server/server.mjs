@@ -13,6 +13,7 @@ import { OpLog, History } from './persist.mjs';
 import { createAccess } from './access.mjs';
 import { validateMessage, RateLimiter } from './validate.mjs';
 import { createAi } from './ai/index.mjs';
+import { clientAddress } from './ai/limits.mjs';
 import { catalogVersion } from './ai/shapes.mjs';
 import { setMockScript, mockLog } from './ai/mock.mjs';
 
@@ -24,6 +25,9 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.resolve(ROOT, process.env.DATA_DIR || 'data');
 const TEST_HOOKS = process.env.COLLAB_TEST_HOOKS === '1';
 const TRUST_ALB = process.env.TRUST_ALB_HEADERS === '1';
+// Reverse proxies in front that add to X-Forwarded-For (Caddy, nginx: 1). The
+// address is only used to tell people apart for the AI limits.
+const TRUST_PROXY = Math.max(0, Math.floor(Number(process.env.TRUST_PROXY || (TRUST_ALB ? 1 : 0))) || 0);
 const MAX_MSG = 8 * 1024 * 1024;
 const MAX_CLIENTS = Number(process.env.MAX_CLIENTS_PER_ROOM || 50);
 // Origins allowed to open the WebSocket. Empty = same host as the request.
@@ -299,8 +303,9 @@ async function api(req, res, p, url) {
     // a request may carry attached files (20 MB, base64) next to the diagram
     const body = await readJson(req, mai[2] && mai[2] !== 'official' && mai[2] !== 'estimate' ? 256 * 1024 : 32 * 1024 * 1024);
     if (!body) return json(res, 413, { error: 'body too large or not JSON' });
-    if (!mai[2]) return ai.run(req, res, { room: mai[1], user: id, body });
-    if (mai[2] === 'official') return ai.officialRun(req, res, { room: mai[1], user: id, body });
+    const user = { ...id, ip: clientAddress(req, TRUST_PROXY) };
+    if (!mai[2]) return ai.run(req, res, { room: mai[1], user, body });
+    if (mai[2] === 'official') return ai.officialRun(req, res, { room: mai[1], user, body });
     if (mai[2] === 'estimate') return ai.estimate(req, res, { room: mai[1], user: id, body });
     if (mai[2] === 'session') return ai.sessionAction(req, res, { room: mai[1], user: id, body });
     if (mai[2] === 'instructions') return ai.setInstructions(req, res, { room: mai[1], user: id, body });
@@ -484,6 +489,12 @@ async function testHook(p, url, res, req) {
   } else if (p === '/__test/ai-last') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify(mockLog[mockLog.length - 1] || null));
+  }
+  if (p === '/__test/ai-limits') {
+    // sets today's limits; without parameters: what was spent
+    for (const k of ['all', 'user']) if (url.searchParams.has(k)) ai.limits[k] = Number(url.searchParams.get(k));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ all: ai.limits.all, user: ai.limits.user, spent: ai.limits.spent.all, held: ai.limits.held.all }));
   }
   if (p === '/__test/drop') {
     // close every socket of the room and refuse reconnects for ms
