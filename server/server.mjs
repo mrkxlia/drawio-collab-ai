@@ -51,7 +51,7 @@ const oplog = new OpLog(DATA_DIR);
 const history = new History(DATA_DIR, process.env, storage.history || null);
 const access = await createAccess(process.env, DATA_DIR);
 const rooms = new Map();
-// AI chat (off unless AI_PROVIDER or ANTHROPIC_API_KEY is set, see README)
+// AI chat (off unless AI_PROVIDER or ANTHROPIC_API_KEY is set, see docs/AI.md)
 const ai = await createAi(process.env, { dataDir: DATA_DIR, log, testHooks: TEST_HOOKS,
   broadcast: (roomId, msg) => { const r = rooms.get(roomId); if (r) r.broadcast(msg); } });
 // the AI's shape catalog is built from draw.io's sidebar: after a draw.io

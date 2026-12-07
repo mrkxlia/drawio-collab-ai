@@ -2,7 +2,7 @@
 
 - 状態：採用
 - 日付：2026-12-03（2026-12-06 に選定記録の ADR-05 を反映）
-- 関連：[0002](0002-drawio-embed-and-relay-server.md)、[0004](0004-conflict-rules.md)、README「仕組み」、docs/REVIEW.md A1〜A9
+- 関連：[0002](0002-drawio-embed-and-relay-server.md)、[0004](0004-conflict-rules.md)、docs/ARCHITECTURE.md、docs/REVIEW.md A1〜A9
 
 ## 背景
 

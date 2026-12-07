@@ -1,0 +1,102 @@
+# 設定（環境変数）
+
+設定はすべて環境変数です。Docker では `docker-compose.yml` の `environment` に書きます。既定のままなら、どれも設定しなくても動きます（AI は無効）。
+
+- [基本](#基本)
+- [アクセスと防御](#アクセスと防御)
+- [保存と版の履歴](#保存と版の履歴)
+- [AI：接続先とモデル](#ai接続先とモデル)
+- [AI：資料の読み方](#ai資料の読み方)
+- [AI：料金の表示と上限](#ai料金の表示と上限)
+- [AI：指示・定型・画面](#ai指示定型画面)
+- [AI：監査ログ](#ai監査ログ)
+- [AI：中継や互換 API 向けの細かい設定](#ai中継や互換-api-向けの細かい設定)
+
+## 基本
+
+| 変数 | 既定 | 意味 |
+|---|---|---|
+| `PORT` / `HOST` | 8080 / 0.0.0.0 | 待ち受け |
+| `DATA_DIR` | `data` | 図（`<room>.drawio`）、op ログ（`oplog/`）、版の履歴（`history/`）、リンク用の鍵（`.room-secret`） |
+
+## アクセスと防御
+
+| 変数 | 既定 | 意味 |
+|---|---|---|
+| `ACCESS_MODE` | `open` | `open`：ルーム名を知っていれば誰でも編集（`?view=1` は閲覧表示だけで強制しない）。`link`：編集用／閲覧用のリンクでだけ開ける（サーバーが役割を強制） |
+| `ROOM_SECRET` | 自動生成 | `link` モードのリンクの署名鍵。未設定なら `DATA_DIR/.room-secret` に生成。変えると配ったリンクがすべて無効になる |
+| `ALLOWED_ORIGINS` / `CSP_IMG_SRC` | ― | WebSocket を許可するオリジン／CSP で許可する画像の取得先 |
+| `MAX_CLIENTS_PER_ROOM` / `RATE_LIMIT_PER_SEC` / `RATE_LIMIT_BURST` | 50 / 100 / 500 | 部屋の人数上限と流量制限 |
+| `TRUST_ALB_HEADERS` / `AWS_REGION` / `ALB_ARN` | ― | ALB+Cognito の認証結果を使う（[DEPLOY.md](DEPLOY.md)） |
+
+外部に公開するときの組み合わせは [DEPLOY.md](DEPLOY.md#外部に公開する) にあります。
+
+## 保存と版の履歴
+
+| 変数 | 既定 | 意味 |
+|---|---|---|
+| `STORAGE` | `file` | 図と版の履歴の保存先：`file`（`DATA_DIR`。Docker ホストのローカル）／`s3`（下の `S3_*`）／`graph`（SharePoint。未検証で、使わない方針） |
+| `S3_BUCKET` / `S3_PREFIX` / `S3_SAVE_INTERVAL_SEC` | ― / ― / 5 | `STORAGE=s3` のバケット・キーの接頭辞（例 `drawio/`）・1 つの図を保存する最短の間隔。リージョンは `AWS_REGION`、認証は AWS の標準の順（タスクロールなど）。S3 互換のサービスは `S3_ENDPOINT` と `S3_FORCE_PATH_STYLE=1` |
+| `HISTORY_INTERVAL_SEC` | 300 | 自動の版を保存する最短間隔 |
+| `HISTORY_MAX_AUTO` | 200 | 自動の版の最大数（直近 1 日は全部、1 週間までは 1 時間に 1 つ、それより前は 1 日に 1 つに間引き） |
+
+## AI：接続先とモデル
+
+| 変数 | 既定 | 意味 |
+|---|---|---|
+| `AI_PROVIDER` | `ANTHROPIC_API_KEY` があれば `anthropic`、なければ無効 | `anthropic`（Claude API。`AI_BASE_URL` で LiteLLM など Messages API を話す中継にも）／`bedrock`（Amazon Bedrock の Claude）／`bedrock-converse`（Bedrock の Converse API。GPT・Nova・gpt-oss・Qwen・Mistral・Kimi・Gemma・Claude などのモデル）／`foundry`（Microsoft Foundry の Claude）／`gpt`（OpenAI の API。`AI_API_KEY`・`AI_MODEL`）／`gemini`（Google の Gemini、OpenAI 互換の窓口。`AI_API_KEY`・`AI_MODEL`）／`openai`（OpenAI 互換：Azure OpenAI・Foundry のモデル・LiteLLM・Ollama・vLLM など）／`off` |
+| `ANTHROPIC_API_KEY` | ― | `anthropic` のキー（`ANTHROPIC_AUTH_TOKEN` や `ant auth login` のプロファイルでも可） |
+| `AI_MODEL` | `claude-sonnet-5-5`（bedrock は `anthropic.claude-sonnet-5-5`） | モデル。`openai` では必須 |
+| `AI_EFFORT` | `medium` | 考える深さ（`low`〜`max`。Claude のみ） |
+| `AWS_REGION`（または `AI_AWS_REGION`） | ― | `bedrock` のリージョン。資格情報は AWS の標準の順（IAM ロール・プロファイル・環境変数） |
+| `AI_BEDROCK_ENDPOINT` | モデル ID が `jp.` `global.` `us.` などで始まれば `invoke`、それ以外は `mantle` | `bedrock` の呼び出し口。`mantle`（Bedrock の Messages API）／`invoke`（InvokeModel。推論プロファイル ID はこちらでだけ使えます） |
+| `AI_BASE_URL` / `AI_API_KEY` / `AI_API_KEY_HEADER` | ― / ― / `authorization` | `openai` の接続先（例 `http://localhost:11434/v1`）とキー。Azure OpenAI は `AI_API_KEY_HEADER=api-key` |
+| `AI_FOUNDRY_RESOURCE` / `AI_API_KEY` | ― | `foundry` のリソース名（`https://<名前>.services.ai.azure.com/anthropic/`。`AI_BASE_URL` で URL を直接指定も可）とキー |
+
+## AI：資料の読み方
+
+| 変数 | 既定 | 意味 |
+|---|---|---|
+| `AI_DOC_READING` | `auto` | PDF の読み方の既定：`auto`（全ページの文字＋AI が必要なページを画像で見る）／`images`（Claude は PDF をそのまま、ほかは文字＋最初の 20 ページの画像）／`native`（Claude には常にそのまま）。docs/DOC-INGEST.md |
+| `AI_OFFICE_CONVERTER_URL` | ― | Office → PDF の変換コンテナ（Gotenberg）の URL。`docker-compose.yml` では `http://office-converter:3000`。設定すると Office のスライド・ページを AI が画像でも見られ、古い形式も読める |
+| `AI_ATTACHMENTS` | 接続先が読めるもの全部 | 添付を絞る：`image,pdf`／`image`／`none`（画像を読めないモデルなど） |
+
+## AI：料金の表示と上限
+
+| 変数 | 既定 | 意味 |
+|---|---|---|
+| `AI_PRICE` | Claude は表から | 料金の単価（USD／100 万トークン）：`入力,出力[,キャッシュ書き込み,キャッシュ読み込み]`。表にないモデル（Nova・gpt-oss など）は、これを設定すると料金が出る |
+| `AI_JPY_PER_USD` | ― | 設定すると料金に円の目安も出す（例 `155`） |
+| `AI_CONFIRM_USD` | 0.3 | 添付があるか図が大きい依頼は、送る前にトークン数と料金の目安を出す。資料と図の読み込み（往復での読み直しを含む）の目安がこの額（USD）以上なら、確認してから送る |
+| `AI_MAX_TOKENS` / `AI_MAX_STEPS` | 32000 / 8 | 1 回の出力の上限／1 依頼でのモデル呼び出し回数の上限 |
+| `AI_TIMEOUT_SEC` | 600 | 1 回のモデル呼び出しの上限（秒）。超えたら止めて「時間内に応答しませんでした」と出す |
+
+利用者ごと・日ごとの利用量の上限はありません（[ADR 0013](adr/0013-ai-room-chat-audit-limits.md)）。
+
+## AI：指示・定型・画面
+
+| 変数 | 既定 | 意味 |
+|---|---|---|
+| `AI_INSTRUCTIONS_FILE` / `AI_INSTRUCTIONS` | ― | 全部屋の AI に付ける管理者の指示（テキストファイル、または環境変数に直接。最大 8,000 字）。固定のシステムプロンプトの後ろに足す（ADR 0024） |
+| `AI_PRESETS_FILE` | 組み込みの 6 件 | 定型の依頼の一覧（JSON：`[{"label":"配置を整える","prompt":"..."}]`、最大 30 件） |
+| `AI_LAYOUT_CHECKS` | 1 | AI が答え終わったあと、追加・移動した図形の重なり・はみ出しを点検して直させる回数（`0` で無効、最大 3）（ADR 0023） |
+| `AI_OFFICIAL_PANEL` | 0 | `1` で draw.io 本体の AI パネル（生成）も出す。サーバーが中継し、同じ接続先・料金の表示を使う（ADR 0019） |
+
+## AI：監査ログ
+
+| 変数 | 既定 | 意味 |
+|---|---|---|
+| `AI_AUDIT_PROMPTS` | 1 | 監査ログに依頼文を残す（`0` でハッシュだけ） |
+| `AI_AUDIT_STDOUT` | 0 | `1` で AI の監査ログを標準出力にも 1 行ずつ書く（`AUDIT {json}`。ECS Fargate で CloudWatch Logs に残すため） |
+
+## AI：中継や互換 API 向けの細かい設定
+
+| 変数 | 既定 | 意味 |
+|---|---|---|
+| `AI_API_VERSION` / `AI_MAX_TOKENS_PARAM` / `AI_EXTRA_HEADERS` / `AI_STREAM_USAGE` | ― / `max_tokens` / ― / 1 | `openai` の追加設定：旧形式の Azure OpenAI の `?api-version=`／新しい OpenAI のモデルは `max_completion_tokens`／中継に送る追加のヘッダー（JSON。例 `{"x-litellm-tags":"drawio"}`）／`0` で `stream_options` を送らない（受け付けない中継向け。トークン数は出なくなる） |
+| `AI_THINKING` / `AI_EAGER_TOOLS` | on / 1 | `off` / `0` で、Claude の thinking・ツール引数のストリーミングを送らない（それらを受け付けない中継向け）。中継の前では `AI_FALLBACKS=0` も |
+| `AI_TOOL_SCHEMA` | `gemini` なら `simple` | `simple` でツール定義から自由形式の対応表（`additionalProperties`）を外す（Gemini など JSON Schema の一部しか受けないモデル向け。LiteLLM 越しの Gemini にも） |
+| `AI_CACHE` | Claude と Nova は 1 | `bedrock-converse` でキャッシュの目印を付けるか（付けると断るモデルがある） |
+| `AI_FALLBACKS` | 1 | Claude API で安全上の理由で断られたとき、別モデルで続ける（サーバー側フォールバック）。`0` で無効 |
+
+社内のプロキシ経由で外に出る場合は、Node.js 24 以上で `NODE_USE_ENV_PROXY=1` と `HTTPS_PROXY` を設定します（未検証）。

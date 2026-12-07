@@ -80,11 +80,11 @@ npm run upgrade-drawio -- --restore          # 途中で止まった実行の後
 
 ## 4. Node.js（Docker イメージ）
 
-Dockerfile は `node:22-alpine` です。イメージを作り直すたびに、22 系の最新（セキュリティ修正を含む）が入ります。系列を上げる（例：24 や 26 の LTS へ）ときは、Dockerfile の `FROM` を変えて `npm test` と Docker の E2E（README「Docker で E2E」）を流します。22 系のサポートは 2027 年 4 月までです。
+Dockerfile は `node:22-alpine` です。イメージを作り直すたびに、22 系の最新（セキュリティ修正を含む）が入ります。系列を上げる（例：24 や 26 の LTS へ）ときは、Dockerfile の `FROM` を変えて `npm test` と Docker の E2E（TESTING.md「Docker で E2E」）を流します。22 系のサポートは 2027 年 4 月までです。
 
 ## 5. AI のモデル
 
-既定のモデル名は `server/ai/anthropic.mjs`（Claude API は `claude-sonnet-5-5`、Bedrock は `anthropic.claude-sonnet-5-5`）、運用では環境変数 `AI_MODEL` で決めます。モデルは提供終了になることがあるので、Anthropic・AWS からの提供終了のお知らせを見たら `AI_MODEL` を変え、実機で数件試します（提案の品質はモデルで変わります）。Bedrock では、使えるモデルがアカウントごとに違うことがあります（README の Bedrock の注）。
+既定のモデル名は `server/ai/anthropic.mjs`（Claude API は `claude-sonnet-5-5`、Bedrock は `anthropic.claude-sonnet-5-5`）、運用では環境変数 `AI_MODEL` で決めます。モデルは提供終了になることがあるので、Anthropic・AWS からの提供終了のお知らせを見たら `AI_MODEL` を変え、実機で数件試します（提案の品質はモデルで変わります）。Bedrock では、使えるモデルがアカウントごとに違うことがあります（AI.md「モデルごとの確認状況」）。
 
 ## 6. 図形カタログだけを作り直す
 

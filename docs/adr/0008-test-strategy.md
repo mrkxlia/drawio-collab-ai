@@ -2,7 +2,7 @@
 
 - 状態：採用
 - 日付：2026-12-04
-- 関連：README「E2E テスト」、docs/AI-DESIGN.md 9 章、コミット e8f01ad・63a6632
+- 関連：docs/TESTING.md、docs/AI-DESIGN.md 9 章、コミット e8f01ad・63a6632
 
 ## 背景
 

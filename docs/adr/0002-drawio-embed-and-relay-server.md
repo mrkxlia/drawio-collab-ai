@@ -2,7 +2,7 @@
 
 - 状態：採用（2026-12-06、利用者「いったん自作で確定」）。前提条件：保守の担い手（draw.io の更新ごとにテストを回し、落ちたら直せる人）を決めること。決まらなければ見直す
 - 日付：2026-12-03（雛形）、2026-12-06（選定記録を反映して改訂）
-- 関連：選定・PoC 記録の ADR-01（Claude Docs「draw.io相当のリアルタイム共同編集環境 選定・PoC記録」）、[0003](0003-consistency-model.md)、[0005](0005-refuse-mixed-versions.md)、[0015](0015-dependency-upgrades.md)、README「CryptPad の Diagram との比較」
+- 関連：選定・PoC 記録の ADR-01（Claude Docs「draw.io相当のリアルタイム共同編集環境 選定・PoC記録」）、[0003](0003-consistency-model.md)、[0005](0005-refuse-mixed-versions.md)、[0015](0015-dependency-upgrades.md)、docs/CRYPTPAD.md
 
 ## 背景
 
@@ -103,4 +103,4 @@
 - 良い点：draw.io の UI・図形ライブラリ・書き出しをそのまま使え、最新の draw.io に追従できる。差分は draw.io 自身の同期と同じ形式。カーソル・版の履歴・追従表示・AI など CryptPad にない機能を足せた
 - 悪い点・リスク：draw.io の**内部の関数**に依存する。更新のたびに回帰テストと修正の担い手が要る（[0015](0015-dependency-upgrades.md) でコマンド化・テスト化して負担を下げたが、人の判断は残る）。調査時点の見積もり（推測）は、PoC に 1 人で 2〜4 週間、本番品質に 2〜4 人月
 - 性能：リモートの操作のたびに図全体の差分を取るので、約 2,000 セルで 1 操作の反映が約 170〜330 ms（計測機による）。これより大きな図は工夫が要る
-- 確かめ方：E2E 01〜12（README「E2E テスト」）
+- 確かめ方：E2E 01〜12（docs/TESTING.md）

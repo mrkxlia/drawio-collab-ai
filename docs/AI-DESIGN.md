@@ -387,14 +387,14 @@ REVIEW B7 のとおり、draw.io は 2026 年にも格納型 XSS の CVE（CVE-2
    - **ラベルはプレーンテキストとして入れる**（`html=1` を付けるが、AI が書いた値は HTML をエスケープ）。既存セルの HTML ラベルは `update` 対象外にしない限り触らない。
    - スタイルのキーの許可リスト（色・線・フォント・配置・`shape`・`edgeStyle`・`rounded` 等）。**`image=` は拒否**（アイコンはカタログの `icon` だけ）。`link` 属性は `https:` / `mailto:` / 相対のみ。
    - `Graph.sanitizeHtml`（DOMPurify）は描画側の一層目として残る（過去に回避された実績があるので、これだけには頼らない）。
-3. draw.io は**追従更新**（REVIEW B7、README の更新手順）。AI 機能の E2E に悪意あるペイロードの回帰テストを入れる（9 章）。
+3. draw.io は**追従更新**（REVIEW B7、UPGRADE.md）。AI 機能の E2E に悪意あるペイロードの回帰テストを入れる（9 章）。
 4. CSP は**変更しない**（ブラウザ→自オリジンのみ。AI の外部通信はすべてサーバー側）。
 
 確信度: 中（検査の網羅性は、次回の draw.io の CVE のたびに見直す前提）。
 
 ### 7.5 監査ログ
 
-`DATA_DIR/audit/ai-YYYYMMDD.jsonl`（追記のみ、日次。README の「監査ログ 未」の最初の実装になる）。
+`DATA_DIR/audit/ai-YYYYMMDD.jsonl`（追記のみ、日次。当時の README の「監査ログ 未」の最初の実装になる）。
 
 ```
 {ts, run, step, room, user:{sub,name}, role, provider, model, 
@@ -594,7 +594,7 @@ REVIEW B7 のとおり、draw.io は 2026 年にも格納型 XSS の CVE（CVE-2
 ### 14.4 テスト
 
 - `npm run test:unit`（`server/ai/ai.test.mjs`、18 件）：`edit_cells` の検査（危険なスタイル・ラベル・ID・件数）、カタログの全図形が検査を通ること、図形検索、Anthropic アダプタ（リクエストの形：`thinking: adaptive`・`output_config.effort`・`fallbacks: "default"` とベータヘッダー・system の `cache_control`・`eager_input_streaming`、テキストとツール引数の断片の結合、429 と中止の分類）、OpenAI 互換アダプタ（変換、断片の結合、Ollama 形式の引数、`length`、HTTP エラー）、Bedrock の呼び出し口の選択
-- `tests/e2e/12-ai.spec.mjs`（6 件）：README の表を参照
+- `tests/e2e/12-ai.spec.mjs`（6 件）：TESTING.md を参照
 
 ### 14.5 実機での確認（Bedrock、2026-12-05）
 

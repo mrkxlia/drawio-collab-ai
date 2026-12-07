@@ -6,12 +6,14 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - ./data:/data
+      - drawio-data:/data
     restart: unless-stopped
     # Office ファイルを PDF に変換して、AI がスライド・ページを画像でも見られるようにする（古い .doc/.xls/.ppt も読める）。
     # 変換コンテナを使わないなら、この行と下の office-converter を消す（Office は文字だけで読む）
     environment:
       AI_OFFICE_CONVERTER_URL: http://office-converter:3000
+      # .env に書くと AI が有効になる（空なら無効）
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     depends_on:
       - office-converter
     # STORAGE=graph と GRAPH_* を設定すると SharePoint に保存（未検証）
@@ -21,7 +23,6 @@ services:
     # AI: ANTHROPIC_API_KEY を設定すると有効（既定 claude-sonnet-5-5）。AI_PROVIDER=bedrock（AWS_REGION、推論プロファイル ID なら AI_MODEL=jp.anthropic.claude-sonnet-4-6 など）/ openai（AI_BASE_URL, AI_MODEL）にも切替可
     # 図と版の履歴を S3 に置くなら STORAGE: s3 と S3_BUCKET / S3_PREFIX / AWS_REGION（ホストの IAM ロールに S3 の権限）。docs/DEPLOY.md
     # 上の environment に足す例:
-    #   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
     #   STORAGE: s3
     #   S3_BUCKET: my-bucket
     #   S3_PREFIX: drawio/
@@ -35,3 +36,6 @@ services:
     # LibreOffice の変換だけを使う：Chromium（URL を取りに行ける）と webhook（結果を任意の URL に送る）は止める
     command: ["gotenberg", "--chromium-disable-routes=true", "--chromium-auto-start=false", "--webhook-disable=true", "--api-timeout=60s"]
 
+volumes:
+  # ホストのフォルダーに置く場合は docs/DEPLOY.md（所有者を uid 1000 にする）
+  drawio-data:

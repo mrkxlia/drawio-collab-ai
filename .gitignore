@@ -12,3 +12,8 @@ upgrade-logs/
 .drawio-prev/
 .shapes-prev.json
 .drawio-version-prev
+
+# local settings (keys, proxy password hashes)
+.env
+Caddyfile
+docker-compose.override.yml

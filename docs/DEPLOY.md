@@ -38,14 +38,72 @@
 ## Docker（ホスト 1 台）
 
 ```
-docker compose up -d --build        # docker-compose.yml。./data をボリュームに
+docker compose up -d --build        # docker-compose.yml。データは名前付きボリューム drawio-data に
 ```
 
 - `office-converter`（Gotenberg 9.9.3、LibreOffice）も一緒に起動する。Office を PDF に変換して、AI がスライド・ページを画像でも見られるようにするため（docs/DOC-INGEST.md）。ポートは外に出さない。Chromium と webhook の機能は止めてある（URL を取りに行く・結果を外に送る機能を使わない）。イメージは約 2.2GB。不要なら compose からこのサービスと `AI_OFFICE_CONVERTER_URL` を消す（Office は文字だけで読む）
 
-- `./data`（`DATA_DIR`）をホストのディスクに置く。ホストのバックアップ（EBS のスナップショットなど）で図・版・ログを守る
+- データ（`DATA_DIR`＝コンテナの `/data`）は、名前付きボリューム `drawio-data` に入る。`docker compose down` では消えず、`down -v` で消える。手元に写すには `docker compose cp drawio-collab:/data ./backup`
+- ホストのフォルダーに置くなら `drawio-data:/data` を `./data:/data` に変え、先に `mkdir data && sudo chown 1000:1000 data` を実行する（コンテナは uid 1000 で動く。Docker に作らせると root の所有になり、書き込めない）
 - S3 に保存するなら、`docker-compose.yml` の `environment` に `STORAGE: s3`・`S3_BUCKET`・`AWS_REGION` を足し、ホストの IAM ロール（EC2 のインスタンスプロファイル）に S3 の権限を付ける
 - 前段に ALB（HTTPS、Cognito の認証）を置く場合は ECS と同じ（下の「ALB」）
+
+## 外部に公開する
+
+アプリ自身は http だけで、ログインもない。インターネットに出すときは、前段のプロキシで **HTTPS とログイン**を付け、8080 番は外に出さない。
+
+`ACCESS_MODE=link`（共有リンク）だけでは足りない。入口に届く人は誰でも `POST /api/rooms` で新しい部屋を作れ、その部屋で AI を使える（AI の利用量に上限はない）。
+
+### 例：Docker と Caddy
+
+用意するもの：サーバーを指すドメイン名、外から届く 80 番と 443 番。証明書は Caddy が自動で取る。
+
+1. パスワードのハッシュを作る（パスワードを聞かれる）
+
+   ```bash
+   docker run --rm -it caddy:2.11.9 caddy hash-password
+   ```
+
+2. `Caddyfile` を作る（ドメイン名とハッシュを置き換える）
+
+   ```
+   draw.example.com {
+   	basic_auth {
+   		team <ハッシュ>
+   	}
+   	reverse_proxy drawio-collab:8080
+   }
+   ```
+
+3. `docker-compose.override.yml` を作る（`docker compose` が自動で読む）
+
+   ```yaml
+   services:
+     drawio-collab:
+       ports: !reset []        # 8080 を外に出さない
+       environment:
+         ACCESS_MODE: link
+     caddy:
+       image: caddy:2.11.9
+       restart: unless-stopped
+       ports: ["80:80", "443:443"]
+       volumes:
+         - ./Caddyfile:/etc/caddy/Caddyfile:ro
+         - caddy-data:/data
+   volumes:
+     caddy-data:
+   ```
+
+4. `docker compose up -d --build` で起動し、`https://draw.example.com` を開く
+
+注意：
+
+- `ports` を残したまま ufw などで 8080 を閉じても、Docker が開けたポートには効かないことがある。上の例のように公開そのものをやめる
+- パスワードは全員共通。閲覧リンクを渡す相手にも要る。人ごとのログインが要るなら、下の ALB＋Cognito か、OIDC に対応したプロキシを前段に置く
+- パスワードを知っている人は誰でも AI を使える。API の提供元の側で利用額の上限を設定する
+- draw.io の脆弱性に追従する（[UPGRADE.md](UPGRADE.md)）。未対応のレビュー指摘は [REVIEW.md](REVIEW.md) の「第 4 版」
+
+確かめたこと（2026-12-07、この PC、`localhost` と Caddy の自己署名の証明書）：パスワードなしでは画面・部屋の作成・WebSocket がすべて 401。パスワードありで、3 人（編集 2・閲覧 1）の同期と AI の応答（テスト用のモデル）が HTTPS 越しに動いた。本物のドメイン名と証明書では未確認。
 
 ## ECS Fargate
 
@@ -102,6 +160,22 @@ Fargate のディスクはタスクを作り直すと消える。
 4. AI に依頼でき、料金が表示され、CloudWatch Logs に `AUDIT {…}` の行が出る
 5. 新しいイメージを配備して、止まる時間と、開いていたタブが再接続・再読み込みの案内になることを確かめる
 6. ログインの期限が切れたときに「ログインの有効期限が切れました」と出る（ALB のセッション切れと WebSocket の実測）
+
+## 本番化に必要なこと
+
+| 項目 | 状態 | メモ |
+|---|---|---|
+| 認証 | 前段に任せる | 共通のパスワードなら Caddy（「外部に公開する」）。人ごとのログインは、ALB の `authenticate-cognito` を前段に置き、`TRUST_ALB_HEADERS=1`、`AWS_REGION`、`ALB_ARN`（必須）を設定すると、ALB が付ける `x-amzn-oidc-data`（ES256 署名、signer＝ALB の ARN）を検証して表示名にします。コードはありますが**未検証**。セッション切れ時の WebSocket の挙動も要実測。Cognito に Entra ID を IdP として登録すれば社員アカウントで入れます |
+| HTTPS | 前段で終端 | アプリ自身は http だけ。Docker では前段に Caddy などを置く（「外部に公開する」。この PC で確認済み）。AWS では ALB で終端（ACM 証明書、未検証）。認証アクションは HTTPS リスナーが必須です |
+| 権限 | 一部 | `ACCESS_MODE=link` で、編集用／閲覧用リンク（HMAC 鍵）を持つ人だけが開けます。鍵は部屋ごとに固定で期限はなく、無効にするには `ROOM_SECRET` を変える（全部屋のリンクが無効になる）しかありません。利用者ごとの ACL が要るなら、認証（ALB）と組み合わせた部屋ごとのメンバー管理が必要です。WebSocket の Origin 検査と、部屋作成 API の同一オリジン検査は実装済み |
+| 保存先 | 対応 | `STORAGE=file`（Docker ホストのローカル）と `STORAGE=s3`（図と版の履歴を S3 に）を切り替え。S3 は本物の S3 で確認済み（この PC から、と ECS Fargate から。2026-12-06）。配備の手順は [docs/DEPLOY.md](DEPLOY.md) |
+| SharePoint 保存 | 未検証（使わない方針） | `STORAGE=graph` と `GRAPH_TENANT_ID` / `GRAPH_CLIENT_ID` / `GRAPH_CLIENT_SECRET` / `GRAPH_DRIVE_ID` / `GRAPH_FOLDER`。保存は最短 60 秒間隔（保存ごとに SharePoint の版が増えるため）、429 は Retry-After で再試行。権限は文書上 Files.ReadWrite.All が最小（Sites.Selected は明示付与が必要で要検証）。秘密度ラベル付きファイルはアプリのみ認証では更新不可 |
+| 冗長化 | 未 | 1 プロセス（ECS でも 1 タスク、配備は古いタスクを止めてから）で動かします（[docs/DEPLOY.md](DEPLOY.md)）。ルームの状態はプロセスのメモリ上にあります（op ログで再起動からは復旧）。複数台にするなら、ルーム単位のスティッキー振り分けか Redis 等が必要です |
+| 消失範囲 | 対応 | 連番を振った op は中継と同時に `DATA_DIR/oplog/` に追記し、再起動時に復元します（09 でテスト）。追記は中継を待たないため、落ちる直前の数ミリ秒分は失われ得ます。op ログ・AI のチャット・監査ログは `STORAGE=s3` でも `DATA_DIR` に置くので、Docker では永続ボリューム、ECS Fargate では EFS か、消えてよい前提での運用が必要です（[ADR 0020](adr/0020-runtime.md)、未決定） |
+| draw.io の更新 | 運用 | draw.io は 2026 年にも格納型 XSS の CVE が出ています。リアルタイム同期では細工した図形が全員に即座に届くので、最新版への追従が前提です。`npm run check-updates` が今の版に該当するセキュリティ勧告を判定し、`npm run upgrade-drawio` で取得からテストまでを通しで行います（docs/UPGRADE.md）。新しい版の通知は、定期実行に登録しない限り自動では来ません（Dependabot は未設定） |
+| 監査ログ | 一部 | AI の利用（誰が・何を頼み・適用したか）は `DATA_DIR/audit/` に記録します。図の編集そのものは、op ログがスナップショット保存のたびに切り詰められるので監査には使えません。誰がいつ編集したかを残すなら別途記録が必要です |
+| AI | 一部 | Bedrock の Claude Sonnet 4.6 では実機で動作を確認しました（AWS 構成図の新規作成と追記、各 10〜90 秒。pptx・PDF・画像からの描き起こし、各 20〜60 秒）。Office ファイルの読み取りは python-pptx と LibreOffice が書いたファイルで確認しました。PowerPoint や Excel 本体で作った複雑なファイル（SmartArt・図形の回転・結合セル・数式の結果）は未確認です。Claude API 直・Claude 5 系・Azure OpenAI・Ollama は未確認です（テストは台本で動くモデルと偽のサーバーで実施）。提案の品質の体系的な評価と、ALB 越しの SSE（ストリーミング）の実測もまだです |
+| 容量 | 未計測 | 1 プロセスで何人・何図形まで耐えるかは未計測です |
 
 ## 実地の確認（2026-12-06、東京リージョン）
 

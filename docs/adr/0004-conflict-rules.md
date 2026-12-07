@@ -2,7 +2,7 @@
 
 - 状態：採用（2026-12-06、利用者が「削除優先＋通知と復元」を選択）
 - 日付：2026-12-03（第 2 版）、2026-12-06 に決定
-- 関連：[0003](0003-consistency-model.md)、docs/REVIEW.md A6・「第 2 版」、README「仕組み」「既知の制限」
+- 関連：[0003](0003-consistency-model.md)、docs/REVIEW.md A6・「第 2 版」、docs/ARCHITECTURE.md
 
 ## 背景
 

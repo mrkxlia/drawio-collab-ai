@@ -2,7 +2,7 @@
 
 - 状態：採用（2026-12-06、利用者が「問題が起きるまではそのまま」を選択）。選定記録 ADR-11 の前半。版の履歴は [0006](0006-persistence.md) で実装済み
 - 日付：2026-12-06
-- 関連：[0006](0006-persistence.md)、docs/REVIEW.md C6、README「既知の制限」
+- 関連：[0006](0006-persistence.md)、docs/REVIEW.md C6、docs/ARCHITECTURE.md「既知の制限」
 
 ## 背景
 

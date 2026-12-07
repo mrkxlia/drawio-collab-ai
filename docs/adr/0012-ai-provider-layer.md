@@ -2,7 +2,7 @@
 
 - 状態：採用（可搬性の拡張は [0016](0016-ai-usage-and-portability.md) で提案中）
 - 日付：2026-12-05
-- 関連：docs/AI-DESIGN.md 3.3・8 章・14.5、README「AI アシスタント」、コミット ebfb56d・a74058e
+- 関連：docs/AI-DESIGN.md 3.3・8 章・14.5、docs/AI.md、コミット ebfb56d・a74058e
 
 ## 背景
 
