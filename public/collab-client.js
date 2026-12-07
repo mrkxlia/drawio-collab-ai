@@ -30,16 +30,36 @@
 
   (function waitForDraw() {
     if (window.Draw && typeof window.Draw.loadPlugin === 'function') {
+      connectEarly();
       window.Draw.loadPlugin(function (ui) { waitForFile(ui); });
     } else {
       setTimeout(waitForDraw, 20);
     }
   })();
 
+  var PROTOCOL = 4;         // must match COLLAB_PROTOCOL in server.mjs
+  function socketUrl(since) {
+    return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host +
+      '/rt?room=' + encodeURIComponent(ROOM) + '&name=' + encodeURIComponent(NAME) +
+      (urlParams.view === '1' ? '&view=1' : '') + (KEY ? '&k=' + encodeURIComponent(KEY) : '') +
+      // the server refuses clients running another draw.io build or protocol
+      '&dv=' + encodeURIComponent(EditorUi.VERSION) + '&pv=' + PROTOCOL +
+      (since == null ? '' : '&since=' + since);
+  }
+  // The room's state is fetched while draw.io is still starting; connect()
+  // takes the connection over with what has arrived so far.
+  var early = null;
+  function connectEarly() {
+    try {
+      early = { ws: new WebSocket(socketUrl(null)), queue: [] };
+      early.ws.onmessage = function (e) { early.queue.push(e); };
+    } catch (e) { early = null; }
+  }
+
   function waitForFile(ui) {
     var file = ui.getCurrentFile();
     if (file && ui.pages && ui.pages.length) start(ui, file);
-    else setTimeout(function () { waitForFile(ui); }, 50);
+    else setTimeout(function () { waitForFile(ui); }, 10);
   }
 
   // File node attributes that belong to the document (DrawioFile keeps the
@@ -104,10 +124,11 @@
     var outdated = false;     // server runs another draw.io build: reload needed
     var idle = false;         // disconnected because nobody used this tab
     var failures = 0;         // connection attempts that failed in a row
-    var PROTOCOL = 4;         // must match COLLAB_PROTOCOL in server.mjs
     var idleTimer = null, idleDeadline = 0, checkDue = false;
 
     api.ui = ui;
+    // large pages: what is visible is drawn first (collab-lazy.js)
+    var lazy = api.lazy = window.__collabLazy(ui);
 
     // Like CryptPad (#1407 / #2238): no editing until the room state has
     // arrived, otherwise edits made while loading would be overwritten.
@@ -150,6 +171,9 @@
       return out;
     }
     function attrsOfXml(xml) {
+      // the opening tag is enough (a large document takes 100 ms to parse)
+      var tag = /^\s*(?:<\?xml[^>]*\?>\s*)?(<mxfile(?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*\/?>/.exec(xml);
+      if (tag) xml = tag[1] + '/>';
       try { return readAttrs(mxUtils.parseXml(xml).documentElement); } catch (e) { return readAttrs(null); }
     }
     function diffAttrs(a, b) {
@@ -722,7 +746,7 @@
       }
       applySequenced(msg.ops);
       lastSeq = msg.seq;
-      render();
+      lazy.run(render);
       reportLost(before);
       ready = true;
       forceFull = false;
@@ -730,7 +754,7 @@
       failures = 0;
       api.state = 'online';
       graph.setEnabled(!api.viewOnly);
-      scheduleReactiveFlush();
+      setTimeout(function () { if (ready) scheduleReactiveFlush(); }, 0);
       // Ops still pending were never sequenced (or the ack was lost): send
       // them again; the server ignores ids it has already sequenced.
       pending.forEach(sendOp);
@@ -781,14 +805,11 @@
       api.state = ready ? 'reconnecting' : 'connecting';
       if (failures >= 2 && api.authExpired) api.state = 'unauthorized';
       emit();
-      var url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host +
-        '/rt?room=' + encodeURIComponent(ROOM) + '&name=' + encodeURIComponent(NAME) +
-        (urlParams.view === '1' ? '&view=1' : '') + (KEY ? '&k=' + encodeURIComponent(KEY) : '') +
-        // the server refuses clients running another draw.io build or protocol
-        '&dv=' + encodeURIComponent(EditorUi.VERSION) + '&pv=' + PROTOCOL +
-        (ready && !forceFull ? '&since=' + lastSeq : '');
-      var sock = ws = new WebSocket(url);
-      var opened = false;
+      // (a connection that was already closed again is simply replaced)
+      var first = early && early.ws.readyState <= 1 ? early : null;
+      early = null;
+      var sock = ws = first ? first.ws : new WebSocket(socketUrl(ready && !forceFull ? lastSeq : null));
+      var opened = sock.readyState === 1;
       sock.onopen = function () { opened = true; };
       sock.onmessage = function (e) {
         var msg;
@@ -833,6 +854,7 @@
         var delay = Math.min(500 * Math.pow(2, retry++), 5000);
         setTimeout(connect, delay);
       };
+      if (first) first.queue.forEach(function (e) { sock.onmessage(e); });
     }
 
     function checkAuth() {
