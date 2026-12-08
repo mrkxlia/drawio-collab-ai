@@ -2,7 +2,7 @@
 
 - 状態：採用（2026-12-06、利用者「いったん自作で確定」）。前提条件：保守の担い手（draw.io の更新ごとにテストを回し、落ちたら直せる人）を決めること。決まらなければ見直す
 - 日付：2026-12-03（雛形）、2026-12-06（選定記録を反映して改訂）
-- 関連：選定・PoC 記録の ADR-01（Claude Docs「draw.io相当のリアルタイム共同編集環境 選定・PoC記録」）、[0003](0003-consistency-model.md)、[0005](0005-refuse-mixed-versions.md)、[0015](0015-dependency-upgrades.md)、docs/CRYPTPAD.md
+- 関連：選定・PoC 記録の ADR-01（Claude Docs「draw.io相当のリアルタイム共同編集環境 選定・PoC記録」）、[0003](0003-consistency-model.md)、[0005](0005-refuse-mixed-versions.md)、[0015](0015-dependency-upgrades.md)
 
 ## 背景
 
@@ -57,7 +57,7 @@
 | 同じ図形の同時変更 | スタイルはキー単位でマージ。削除は通知と復元 | 文字列として後勝ち | ？ |
 | 版の履歴 | 自動・名前付き、全員に反映する復元 | あり | Microsoft 365 の版の履歴 |
 | 他人の画面への追従 | あり | なし | ？ |
-| AI | あり（提案と承認、全員への枠、資料の添付、トークン・料金表示、Claude・Bedrock・Foundry・OpenAI 互換。draw.io 本体の生成パネルもサーバー中継で使える、[0019](0019-official-ai-panel.md)） | なし（CryptPad の開発チームが 2026-11 のブログで「製品に AI 機能はない」と明言。中の draw.io の公式 AI パネルも、公式サイト以外では出ない） | なし（2026-12-06 の調査。Web 版で図を作る Copilot は見つからない。Microsoft の Q&A でも文章から図を作る機能は予定なし。近いのは 2026-12-01 発表の Visio デスクトップ用 MCP（プレビュー、Windows のデスクトップ版を外部の AI から操作）） |
+| AI | あり（提案と承認、全員への枠、資料の添付、トークン・料金表示、Claude・Bedrock・Foundry・OpenAI 互換。draw.io 本体の生成パネルは使わない、[0019](0019-official-ai-panel.md)） | なし（CryptPad の開発チームが 2026-11 のブログで「製品に AI 機能はない」と明言。中の draw.io の公式 AI パネルも、公式サイト以外では出ない） | なし（2026-12-06 の調査。Web 版で図を作る Copilot は見つからない。Microsoft の Q&A でも文章から図を作る機能は予定なし。近いのは 2026-12-01 発表の Visio デスクトップ用 MCP（プレビュー、Windows のデスクトップ版を外部の AI から操作）） |
 | 保存先 | サーバーの作業用ファイル。Box・端末への保存は方針決定済み・未実装（[0006](0006-persistence.md)） | CryptPad サーバー（暗号化）。SharePoint へは .drawio を書き出して手で置く | SharePoint / OneDrive |
 | 書き出し | draw.io の全形式（PNG・SVG・PDF・.drawio など） | .drawio、draw.io のツールバーから PNG・SVG・PDF | Visio の形式・PDF など |
 

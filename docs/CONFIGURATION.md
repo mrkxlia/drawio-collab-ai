@@ -36,7 +36,7 @@
 
 | 変数 | 既定 | 意味 |
 |---|---|---|
-| `STORAGE` | `file` | 図と版の履歴の保存先：`file`（`DATA_DIR`。Docker ホストのローカル）／`s3`（下の `S3_*`）／`graph`（SharePoint。未検証で、使わない方針） |
+| `STORAGE` | `file` | 図と版の履歴の保存先：`file`（`DATA_DIR`。Docker ホストのローカル）／`s3`（下の `S3_*`） |
 | `S3_BUCKET` / `S3_PREFIX` / `S3_SAVE_INTERVAL_SEC` | ― / ― / 5 | `STORAGE=s3` のバケット・キーの接頭辞（例 `drawio/`）・1 つの図を保存する最短の間隔。リージョンは `AWS_REGION`、認証は AWS の標準の順（タスクロールなど）。S3 互換のサービスは `S3_ENDPOINT` と `S3_FORCE_PATH_STYLE=1` |
 | `HISTORY_INTERVAL_SEC` | 300 | 自動の版を保存する最短間隔 |
 | `HISTORY_MAX_AUTO` | 200 | 自動の版の最大数（直近 1 日は全部、1 週間までは 1 時間に 1 つ、それより前は 1 日に 1 つに間引き） |
@@ -83,7 +83,6 @@
 | `AI_INSTRUCTIONS_FILE` / `AI_INSTRUCTIONS` | ― | 全部屋の AI に付ける管理者の指示（テキストファイル、または環境変数に直接。最大 8,000 字）。固定のシステムプロンプトの後ろに足す（ADR 0024） |
 | `AI_PRESETS_FILE` | 組み込みの 6 件 | 定型の依頼の一覧（JSON：`[{"label":"配置を整える","prompt":"..."}]`、最大 30 件） |
 | `AI_LAYOUT_CHECKS` | 1 | AI が答え終わったあと、追加・移動した図形の重なり・はみ出しを点検して直させる回数（`0` で無効、最大 3）（ADR 0023） |
-| `AI_OFFICIAL_PANEL` | 0 | `1` で draw.io 本体の AI パネル（生成）も出す。サーバーが中継し、同じ接続先・料金の表示を使う（ADR 0019） |
 
 ## AI：監査ログ
 

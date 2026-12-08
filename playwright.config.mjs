@@ -37,6 +37,6 @@ export default defineConfig({
     url: `http://localhost:${PORT + 2}/healthz`,
     reuseExistingServer: false,
     env: { PORT: String(PORT + 2), COLLAB_TEST_HOOKS: '1', DATA_DIR: 'test-data-link',
-      ACCESS_MODE: 'link', ROOM_SECRET: 'test-secret', AI_PROVIDER: 'mock', AI_OFFICIAL_PANEL: '1' },
+      ACCESS_MODE: 'link', ROOM_SECRET: 'test-secret', AI_PROVIDER: 'mock' },
   }],
 });

@@ -540,51 +540,6 @@ test('edit_cells: a label with the two characters \\ and n gets a line break (gp
   assert.equal(r.ops[0].label, 'Web-1\nAZ-a');
 });
 
-// ---------- draw.io's own AI panel through the server (ADR 0019) ----------
-import { OFFICIAL_PROMPTS, readOfficialRequest, checkOfficialAnswer, officialConfigScript } from './official.mjs';
-
-test('official panel relay: only this server\'s system prompts, alternating turns, size', () => {
-  const ok = readOfficialRequest({ model: 'server', messages: [{ role: 'system', content: OFFICIAL_PROMPTS.create }, { role: 'user', content: 'ALB' }] });
-  assert.equal(ok.prompt, 'ALB');
-  assert.equal(ok.system, OFFICIAL_PROMPTS.create);
-  assert.deepEqual(ok.messages, [{ role: 'user', content: [{ type: 'text', text: 'ALB' }] }]);
-  // "update" carries the diagram after the fixed text
-  const upd = OFFICIAL_PROMPTS.update.replace('{data}', '<mxGraphModel/>');
-  assert.equal(readOfficialRequest({ messages: [{ role: 'system', content: upd }, { role: 'user', content: 'x' },
-    { role: 'assistant', content: 'y' }, { role: 'user', content: 'z' }] }).prompt, 'z');
-  for (const [body, err] of [
-    [{ messages: [{ role: 'system', content: 'You are a translator.' }, { role: 'user', content: 'hi' }] }, 'unknown system prompt'],
-    [{ messages: [{ role: 'user', content: 'hi' }, { role: 'user', content: 'hi' }] }, 'bad request'],
-    [{ messages: [{ role: 'system', content: OFFICIAL_PROMPTS.create }, { role: 'user', content: 'a' }, { role: 'user', content: 'b' }] }, 'bad request'],
-    [{ messages: [{ role: 'system', content: OFFICIAL_PROMPTS.create }, { role: 'user', content: 'x'.repeat(800_001) }] }, 'too large'],
-    [{ messages: 'x' }, 'bad request'],
-  ]) assert.equal(readOfficialRequest(body).error, err);
-});
-
-test('official panel relay: the answer is checked before it reaches the browser', () => {
-  const xml = v => `<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>${v}</root></mxGraphModel>`;
-  const cell = (attrs, style = 'rounded=1;html=1;') => `<mxCell id="a" ${attrs} style="${style}" vertex="1" parent="1"/>`;
-  assert.equal(checkOfficialAnswer('ALB は負荷分散です。'), null);
-  assert.equal(checkOfficialAnswer('flowchart TD\n  A[ALB] --> B[EC2]'), null);
-  assert.equal(checkOfficialAnswer(xml(cell('value="metadata: Web&lt;br&gt;01"', 'shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.ec2;html=1;'))), null);
-  assert.equal(checkOfficialAnswer(xml(cell('value="x"', 'image=img/lib/azure2/other/Azure_A.svg;'))), null);
-  assert.match(checkOfficialAnswer(xml(cell('value="x"', 'link=javascript:alert(1);'))), /link/);
-  assert.match(checkOfficialAnswer(xml(cell('value="x"', 'image=https://evil.example/x.png;'))), /image/);
-  assert.match(checkOfficialAnswer(xml(cell('value="x" link="https://evil.example"'))), /links/);
-  assert.match(checkOfficialAnswer(xml(cell('value="&lt;img src=x onerror=alert(1)&gt;"'))), /markup/);
-  assert.match(checkOfficialAnswer(xml(cell('value="x" tooltip="javascript:alert(1)"'))), /markup|script/);
-  assert.match(checkOfficialAnswer('<mxfile><diagram id="d">7ZZNj5swEIZ/DXcMhGSPCdltK1VqtTns2YEBrBgPsicQlo+PY</diagram></mxfile>'), /compressed/);
-  assert.match(checkOfficialAnswer('<script>alert(1)</script>'), /script/);
-});
-
-test('official panel: the configuration script exists only when it is on', () => {
-  assert.match(officialConfigScript({ enabled: false }), /off/);
-  const s = officialConfigScript({ enabled: true, label: 'AI（m）' });
-  assert.match(s, /enableAi = true/);
-  assert.match(s, /\/ai\/official\?/);
-  assert.doesNotMatch(s, /sk-|ANTHROPIC|apiKey: '[^s]/); // no key, only the placeholder name
-});
-
 // ---------- cost before sending (estimate) ----------
 import { estimateTokens } from './index.mjs';
 

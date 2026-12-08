@@ -131,11 +131,6 @@ AI の提案の線は、ブラウザが図形（アイコンの下のラベル�
 - Bedrock（2026-12-05）：`AI_PROVIDER=bedrock AWS_REGION=ap-northeast-1 AI_MODEL=jp.anthropic.claude-sonnet-4-6` で提案・プレビュー・適用まで動きました。同じアカウントでも Claude 5 系（`sonnet-5-5` など）は「not available for this account」で使えないことがあり、Mantle の呼び出し口が使えないこともあります。その場合は使えるモデルの推論プロファイル ID を `AI_MODEL` に指定してください。確認には `aws bedrock list-inference-profiles` が使えます
 - Docker イメージには Bedrock 用の AWS SDK（任意の依存）も入ります。不要なら Dockerfile の `npm ci` に `--omit=optional` を付けると小さくなります
 
-## draw.io 本体の AI パネル
-
-draw.io 本体の AI パネル（「生成」）も使えます（`AI_OFFICIAL_PANEL=1`、既定は無効）。サーバーが中継するのでキーはブラウザに出ません。中継で、システムプロンプトの固定・出力の検査・1 部屋 1 実行・部屋のチャットへの記録と料金・監査ログを足しています。全員の画面への枠、資料の添付、カタログによるアイコン選びはないので、主に使うのは今の AI を想定しています。比べてどちらかを選ぶための設定です（[ADR 0019](adr/0019-official-ai-panel.md)）。無効のときは `PreConfig.js` の `enableAi: false` で出ず、E2E 00 で確かめています
-
 ## 関連する文書
 
 - [AI-DESIGN.md](AI-DESIGN.md)：設計と、next-ai-draw-io との比較
-- [AI-PROPOSAL.md](AI-PROPOSAL.md)：社内で API キーや Bedrock の利用を申請するときの材料（比較、料金、統制）

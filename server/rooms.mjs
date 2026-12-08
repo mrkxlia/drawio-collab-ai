@@ -236,7 +236,7 @@ export class Room {
   }
 
   // Throttled, not debounced: during continuous editing the snapshot is still
-  // saved at least every saveDelayMs. Remote storage (SharePoint) uses a long
+  // saved at least every saveDelayMs. Remote storage (S3) uses a long
   // delay because every save creates a file version there.
   scheduleSave() {
     if (this.saveTimer) return;

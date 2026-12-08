@@ -14,7 +14,7 @@ export const BAD_URL = /(?:javascript|vbscript|data)\s*:/i;
 // catalog (draw.io's own img/lib folder), never written by the model.
 const FORBIDDEN_KEYS = new Set(['link', 'linkTarget', 'editableCssRules', 'imageBackground', 'fillImage']);
 const LIB_IMAGE = /^img\/lib\/[A-Za-z0-9_/.-]+\.svg$/;
-export const LABEL_BAD = /<\s*(?:script|iframe|object|embed|foreignObject|svg|img|style|link|meta)\b|\bon[a-z]+\s*=|javascript:|vbscript:|data:text\/html|srcdoc/i;
+const LABEL_BAD = /<\s*(?:script|iframe|object|embed|foreignObject|svg|img|style|link|meta)\b|\bon[a-z]+\s*=|javascript:|vbscript:|data:text\/html|srcdoc/i;
 
 export const TOOLS = [
   {
@@ -97,12 +97,6 @@ function checkStyleEntry(k, v, fromCatalog) {
   if (fromCatalog && k === 'points') return /^[\d.,[\]\s-]{0,2000}$/.test(v) ? null : 'invalid points';
   if (!STYLE_VALUE.test(v) || BAD_URL.test(v)) return `style value of "${k}" is not allowed`;
   return null;
-}
-
-// a style written by a model outside edit_cells (draw.io's Generate panel):
-// the same rules, with draw.io's own library images and connection points allowed
-export function checkStyleString(style) {
-  return checkStyle(style, true);
 }
 
 function checkStyle(style, fromCatalog = false) {

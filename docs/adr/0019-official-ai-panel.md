@@ -1,8 +1,17 @@
 # 0019. draw.io 公式の AI パネル（生成）も、サーバー中継で使えるようにしておく（既定は無効）
 
-- 状態：採用（2026-12-06）。どちらの AI を主にするかは、使ってみてから選ぶ（利用者「両方使えるようにしておきたい。あとあとどちらかを選ぶ想定で」）
+- 状態：**廃止（2026-12-08）**。今の AI に一本化し、中継のコードと `AI_OFFICIAL_PANEL` を削除した（下の「廃止」）。2026-12-06 の採用時は「両方使えるようにしておき、あとでどちらかを選ぶ」だった
 - 日付：2026-12-06
-- 関連：[0009](0009-ai-propose-and-approve.md)、[0010](0010-ai-tools-and-shape-catalog.md)、[0012](0012-ai-provider-layer.md)、[0013](0013-ai-room-chat-audit-limits.md)、[0014](0014-ai-attachments.md)、[0016](0016-ai-usage-and-portability.md)、`server/ai/official.mjs`
+- 関連：[0009](0009-ai-propose-and-approve.md)、[0010](0010-ai-tools-and-shape-catalog.md)、[0012](0012-ai-provider-layer.md)、[0013](0013-ai-room-chat-audit-limits.md)、[0014](0014-ai-attachments.md)、[0016](0016-ai-usage-and-portability.md)
+
+## 廃止（2026-12-08）
+
+- 利用者が、YAGNI のレビューの提案（使っていなければ削除）を了承した。今の AI だけを残す
+- 理由：下の比較のとおり、同時編集の場の要件（全員への枠、提案の共有、資料の添付、部分的な変更）は今の AI の方が満たす。中継は既定で無効で、`update` プロンプトの後半を自由に書けるため汎用の AI 窓口になりうる問題（REVIEW.md R13）も残っていた
+- 失うもの：Mermaid での生成
+- draw.io 本体のパネルは `PreConfig.js` の `enableAi: false` で出さない。ブラウザから AI を直接呼び、検査していない出力を図に入れるため。E2E 00 で、出ないことを確かめている
+
+以下は 2026-12-06 の採用時の記録。
 
 ## 背景
 

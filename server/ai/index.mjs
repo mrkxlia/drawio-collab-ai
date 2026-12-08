@@ -21,7 +21,6 @@ import { Limits } from './limits.mjs';
 import { preparePdfs, viewPages, VIEW_PAGES_TOOL, convertOffice } from './documents.mjs';
 import { officeConverter } from './office.mjs';
 import { pdfSupport } from './pdf.mjs';
-import { officialConfigScript, readOfficialRequest, checkOfficialAnswer } from './official.mjs';
 import { layoutIssues, layoutMessage, parentCycle } from './layout.mjs';
 import { loadAdminSettings, instructionsBlock, RoomInstructions, MAX_ROOM } from './custom.mjs';
 
@@ -519,82 +518,11 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     return sendJson(res, 200, { tokens, exact, usd, confirmUsd });
   }
 
-  // ---------- POST /api/rooms/:room/ai/official: draw.io's own AI panel (AI_OFFICIAL_PANEL=1) ----------
-  // One model turn without tools; the answer (text, Mermaid or draw.io XML)
-  // goes back in the OpenAI shape the panel reads ($.choices[0].message.content).
-  const official = !!provider && env.AI_OFFICIAL_PANEL === '1';
-  const panelError = (res, status, message) => sendJson(res, status, { error: { message } });
-  async function officialRun(req, res, { room, user, body }) {
-    if (!official) return panelError(res, 404, 'draw.io\'s AI panel is off');
-    const r = readOfficialRequest(body);
-    if (r.error) return panelError(res, r.error === 'too large' ? 413 : 400, r.error);
-    if (busy.has(room)) {
-      const other = runs.get(busy.get(room));
-      return panelError(res, 409, (other ? other.name + ' さんの' : '') + 'AI の依頼が実行中です。終わってから送ってください');
-    }
-    const who = Limits.key(user);
-    const held = limits.hold(who, estimateTokens(r.messages));
-    if (held.refused) {
-      refuseLimit(room, user, who, held.refused);
-      return panelError(res, 429, held.refused.error === 'limit_all' ? 'AI の今日の利用上限（全体）に達しました' : 'AI の今日の利用上限（1 人ぶん）に達しました');
-    }
-    const runId = crypto.randomBytes(9).toString('base64url');
-    const name = String(user.name || 'guest').slice(0, 40);
-    busy.set(room, runId);
-    runs.set(runId, { room, token: crypto.randomBytes(18).toString('base64url'), name, sid: null, prompt: r.prompt, state: 'running', time: Date.now() });
-    const ctrl = new AbortController();
-    let done = false;
-    res.on('close', () => { if (!done) ctrl.abort(); });
-    const text = r.prompt.slice(0, 4000);
-    await publish(room, { ev: 'start', run: runId, name, text, via: 'official' });
-    let answer = '', usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outcome = 'ok', error = null, blocked = null;
-    try {
-      const ri = await roomInstr.get(room);
-      const turn = await provider.turn({ system: r.system + instructionsBlock(admin.instructions, ri && ri.text), tools: [], messages: r.messages, signal: ctrl.signal });
-      usage = { ...usage, ...turn.usage };
-      held.done(turn.usage);
-      answer = turn.content.filter(b => b.type === 'text').map(b => b.text).join('');
-      if (turn.stop === 'refusal') outcome = 'refused';
-      blocked = checkOfficialAnswer(answer);
-    } catch (e) {
-      error = provider.classify(e);
-      held.done(chargeHeld(error.code));
-      outcome = error.code === 'aborted' ? 'aborted' : 'error';
-      log('AI panel run failed', room, runId, error.code);
-    } finally {
-      done = true;
-      busy.delete(room);
-      runs.get(runId).state = 'done';
-    }
-    const usd = costOf(usage, price.price);
-    const spent = { usage, usd };
-    if (outcome === 'ok' && blocked) outcome = 'blocked';
-    const note = outcome === 'ok' ? 'draw.io の生成パネルで作成しました（図には、依頼した人が「挿入」か「適用」を押したときに反映されます）'
-      : outcome === 'blocked' ? 'AI の出力に許可されていない内容があったため、渡しませんでした' : null;
-    if (note) await publish(room, { ev: 'answer', run: runId, name, text: note, via: 'official', ...spent });
-    else await publish(room, { ev: 'error', run: runId, name, code: outcome === 'refused' ? 'refused' : error ? error.code : 'error', via: 'official', ...spent });
-    await audit({ kind: 'run', via: 'official', run: runId, room, user: { sub: user.sub || null, name }, provider: provider.name, model: provider.model,
-      ...(auditPrompts ? { prompt: text } : {}), prompt_chars: text.length,
-      prompt_sha256: crypto.createHash('sha256').update(text).digest('hex'),
-      steps: 1, usage, usd, outcome, ...(blocked ? { blocked } : {}), ...(error ? { error: error.code } : {}) });
-    if (outcome === 'aborted') return;
-    if (outcome === 'blocked') {
-      // shown in the panel as the AI's answer
-      return sendJson(res, 200, { choices: [{ message: { role: 'assistant',
-        content: 'この出力は安全のため表示しません（' + blocked + '）。依頼を言い換えてもう一度送ってください。' } }], usage });
-    }
-    if (outcome !== 'ok') return panelError(res, outcome === 'refused' ? 400 : error && error.code === 'rate_limited' ? 429 : 502,
-      outcome === 'refused' ? 'AI がこの依頼を断りました' : 'AI でエラーが起きました');
-    return sendJson(res, 200, { choices: [{ message: { role: 'assistant', content: answer } }], usage });
-  }
-
   return {
     enabled: !!provider,
-    official,
-    officialScript: () => officialConfigScript({ enabled: official, label: 'AI（' + (provider ? provider.model : '') + '）' }),
     config: () => ({ enabled: !!provider, provider: provider ? provider.name : null, model: provider ? provider.model : null,
       // the browser shows tokens and the estimated cost (priced: whether a list price is known)
-      priced: !!price.price, ...(jpyPerUsd ? { jpyPerUsd } : {}), ...(official ? { officialPanel: true } : {}),
+      priced: !!price.price, ...(jpyPerUsd ? { jpyPerUsd } : {}),
       confirmUsd: Number(env.AI_CONFIRM_USD ?? 0.3),
       presets: admin.presets, // preset requests (ADR 0024)
       // what the browser may attach (checked again here)
@@ -629,7 +557,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       broadcast(room, { t: 'ai', ev: 'session', session: next });
       return sendJson(res, 200, { session: next });
     },
-    run, report, onLeave, officialRun, estimate,
+    run, report, onLeave, estimate,
     limits, // (test hook)
   };
 }

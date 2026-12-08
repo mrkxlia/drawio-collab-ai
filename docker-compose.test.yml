@@ -41,7 +41,6 @@ services:
       ACCESS_MODE: link
       ROOM_SECRET: test-secret
       AI_PROVIDER: mock
-      AI_OFFICIAL_PANEL: "1"
     volumes:
       - test-data-link:/data
     healthcheck:

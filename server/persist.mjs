@@ -1,5 +1,5 @@
 // Local persistence that is independent of where the diagram itself is saved
-// (STORAGE=file or graph): the op log and the version history. Both live in
+// (STORAGE=file): the op log and the version history. Both live in
 // DATA_DIR, so a container needs a persistent volume there.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';

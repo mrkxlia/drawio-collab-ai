@@ -87,7 +87,6 @@ Caddy を使った設定例は [docs/DEPLOY.md](docs/DEPLOY.md#外部に公開�
 | テストの流し方と内容 | [docs/TESTING.md](docs/TESTING.md) |
 | 設計判断の理由 | [docs/adr/](docs/adr/README.md) |
 | レビューの指摘と対応状況 | [docs/REVIEW.md](docs/REVIEW.md) |
-| CryptPad との比較 | [docs/CRYPTPAD.md](docs/CRYPTPAD.md) |
 
 ## 主な制限
 

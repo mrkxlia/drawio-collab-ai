@@ -52,7 +52,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | `server/server.mjs` | 静的配信（gzip・ETag・CSP）、WebSocket（Origin 検査・版の検査・人数上限）、ALB の認証ヘッダー検証、テスト用フック |
 | `server/validate.mjs` | 受信メッセージの検証と流量制限 |
 | `server/rooms.mjs` | ルーム：連番付与、中継、再接続用の op 保持、重複 op の排除、スナップショット、状態ハッシュの多数決 |
-| `server/storage.mjs` | 保存先：ファイル（既定）／S3／SharePoint（Graph API、**未検証**） |
+| `server/storage.mjs` | 保存先：ファイル（既定）／S3 |
 | `server/persist.mjs` | op ログ（クラッシュ復旧）と版の履歴（自動・名前付き、間引き） |
 | `server/access.mjs` | 共有リンク（HMAC の鍵で役割を決める。DB 不要） |
 
@@ -64,7 +64,6 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | `server/ai/anthropic.mjs` / `openai-compat.mjs` / `responses.mjs` / `mock.mjs` | モデルの接続先：Claude API・Bedrock・Foundry の Claude（公式 SDK）／OpenAI 互換（fetch）／Foundry の GPT（Responses API、fetch）／テスト用の台本 |
 | `server/ai/tools.mjs` / `prompt.mjs` / `shapes.mjs` / `shapes.json` | ツール定義と引数の検査（スタイル・ラベル・ID・件数）、システムプロンプト、図形カタログと検索 |
 | `server/ai/layout.mjs` / `custom.mjs` | 提案の配置の点検（重なり・はみ出し）／管理者と部屋の指示、定型の依頼 |
-| `server/ai/official.mjs` | draw.io 本体の AI パネルの中継：設定（PreConfig.js の後ろに付ける）、受け付けるシステムプロンプト、出力の検査 |
 | `server/ai/office.mjs` | Office → PDF の変換コンテナ（Gotenberg）とのやり取り |
 | `server/ai/documents.mjs` / `pdf.mjs` | PDF の読み方（全ページの文字、スキャンの判定、`view_pages` の道具）／PDF.js での文字の抽出とページの画像化 |
 | `server/ai/limits.mjs` | AI の 1 日の利用上限（全体と 1 人ごと） |
@@ -108,7 +107,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 
 - 不一致の判定は同じ連番で報告されたハッシュの多数決です。2 人だけで食い違ったときは先に報告した側が正とされるので、先に報告したクライアントが壊れていると正常な側が再同期されます
 - 大きな図の 1 操作の反映は、図形 1,500 個で約 60 ms、4,500 個で約 110〜140 ms です（[ADR 0025](adr/0025-large-diagrams.md)）。同時の追加や削除が重なったときは図全体を作り直すので、これより遅くなります
-- 画像の別保存は未実装です（[CryptPad との比較](CRYPTPAD.md)を参照）
+- 画像の別保存は未実装です（[ADR 0018](adr/0018-images.md)）
 - 同時に「削除」と「編集」が起きると削除が勝ちます。消えた側には通知と「元に戻す」が出ますが、自動では復活しません（draw.io 本体は編集側を自動で復活させる設計）。復元できるのは今表示しているページの図形だけです（他のページでは通知のみ）
 - 版の「プレビュー」はありません（ダウンロードして開くか、戻してから Ctrl+Z）
 - 元に戻す（Ctrl+Z）の履歴は draw.io の `DrawioFile.patch` と同じく他の人の変更をまたいで保持されますが、絡んだときの挙動は詰めていません

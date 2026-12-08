@@ -28,7 +28,6 @@ services:
     depends_on:
       - office-converter
     networks: [default, converter]
-    # STORAGE=graph と GRAPH_* を設定すると SharePoint に保存（未検証）
     # TRUST_ALB_HEADERS=1 / AWS_REGION / ALB_ARN で ALB+Cognito の認証結果を使用
     # ACCESS_MODE=link で共有リンク（編集用／閲覧用）を持つ人だけが開ける。ROOM_SECRET は未設定なら /data/.room-secret に生成
     # /data には図・op ログ・版の履歴・AI チャット・監査ログが入るので永続ボリュームにすること
