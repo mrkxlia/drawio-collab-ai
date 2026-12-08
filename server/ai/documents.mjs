@@ -8,7 +8,8 @@
 //     every page); other models the text and images of the first pages.
 //
 // The text costs about a tenth of the PDF as it is (51 slides: 7k vs 93k tokens).
-import { pdfText, pdfPageImages, pdfSupport, PDF_LIMITS } from './pdf.mjs';
+import { pdfSupport, PDF_LIMITS } from './pdf.mjs';
+import { pdfText, pdfPageImages } from './sandbox.mjs';
 import { AttachmentError } from './attachments.mjs';
 
 // Office blocks (readAttachments with office: true) -> PDF blocks through the
@@ -66,7 +67,7 @@ export async function preparePdfs(blocks, { reading = 'auto', canReadPdf = true,
     }
     if (!support.text) throw new AttachmentError('pdf_unsupported', name);
     let text;
-    try { text = await pdfText(bytes); } catch { throw new AttachmentError('broken_file', name); }
+    try { text = await pdfText(bytes); } catch (e) { throw new AttachmentError(e.code === 'too_complex' ? e.code : 'broken_file', name); }
     const chars = text.pages.reduce((n, p) => n + p.length, 0);
     const scanned = chars / Math.max(1, text.pages.length) < SCANNED_CHARS_PER_PAGE;
     // pages sent as images right away

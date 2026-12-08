@@ -29,6 +29,7 @@ export function createMockProvider() {
   let calls = 0;
   return {
     name: 'mock',
+    maxTokens: 2000, // what the limits hold per call
     accepts: { image: true, pdf: true },
     model: 'mock',
     async turn({ system, tools, messages, signal, onText }) {

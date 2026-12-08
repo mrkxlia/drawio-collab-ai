@@ -383,7 +383,6 @@
     }
     function diffFromShadow() {
       if (dirtyAll) {
-        api.fullDiffs = (api.fullDiffs || 0) + 1;
         return ui.diffPages(shadow, ui.pages);
       }
       var skip = Object.create(null);
@@ -480,7 +479,6 @@
           ui.updatePageRoot(page);
           var repaired = Object.create(null);
           if (file.repairUnrenderableEdges(page, repaired)) {
-            api.repairs = (api.repairs || 0) + 1;
             for (var id in repaired) markDirty(page.getId(), id);
           }
         }
@@ -673,7 +671,6 @@
       });
       if (!lost.length) return;
       api.lost = api.lost.concat(lost);
-      api.lostCount = (api.lostCount || 0) + lost.length;
       var names = lost.map(function (b) { return b.label; }).filter(Boolean).slice(0, 3).join('、');
       notify('lost', lost.length + ' 個の図形への変更が、他の人の削除によって失われました' +
         (names ? '（' + names + '）' : ''), { restorable: lost.some(function (b) { return b.clone; }) });
@@ -729,7 +726,6 @@
     }
 
     function onWelcome(msg) {
-      api.lastWelcome = { mode: msg.mode, seq: msg.seq, ops: msg.ops.length, snapshotSeq: msg.snapshot && msg.snapshot.seq };
       mySid = msg.sid;
       api.sid = msg.sid;
       api.peers = msg.peers;
@@ -891,11 +887,9 @@
     setInterval(function () {
       if (!idle && ready && ws && !pending.length && Date.now() - lastInput > IDLE_MS) {
         idle = true;
-        api.idles = (api.idles || 0) + 1;
         ws.close();
       }
     }, Math.min(10000, IDLE_MS / 2));
-    api.wake = activity;
 
     // ---------- presence: cursors and selections ----------
     var remotes = {}; // sid -> { name, color, page, x, y, ids, el, highlights, view }
@@ -1130,7 +1124,6 @@
     // ---------- test / debugging API ----------
     // Canonical form of the whole document for convergence checks.
     api.canonical = function () { return canonicalOf(ui.pages, readAttrs(ui.fileNode)); };
-    api.confirmedHash = function () { return confirmed ? hash(canonicalOf(confirmed, confirmedAttrs)) : null; };
     api.mergeStyle = mergeStyle;
     // Test hook: silently corrupt the local copy (confirmed and editor) of the
     // first shape, as a bug would, to check that divergence is detected.

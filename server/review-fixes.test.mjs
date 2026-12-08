@@ -89,3 +89,96 @@ test('layout: a parent loop is found, and the layout check never hangs on one', 
   layoutIssues(ctx, [{ op: 'update', id: 'a', parent: 'c', x: 5 }]);
   assert.ok(Date.now() - t < 1000);
 });
+
+// ---------- security review, 2026-12-07 (second) ----------
+import zlib from 'node:zlib';
+import { History } from './persist.mjs';
+import * as sandbox from './ai/sandbox.mjs';
+
+// the longest time the server's own thread was blocked while fn ran
+async function blockedWhile(fn) {
+  let last = performance.now(), worst = 0;
+  const t = setInterval(() => { const n = performance.now(); worst = Math.max(worst, n - last); last = n; }, 5);
+  try { await fn(); } finally { clearInterval(t); }
+  return worst;
+}
+function pdfWith(content) {
+  const z = zlib.deflateSync(content);
+  const objs = ['<</Type/Catalog/Pages 2 0 R>>', '<</Type/Pages/Kids[3 0 R]/Count 1>>', '<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R>>'];
+  return Buffer.concat([Buffer.from('%PDF-1.4\n' + objs.map((o, i) => `${i + 1} 0 obj${o}endobj\n`).join('') + `4 0 obj<</Length ${z.length}/Filter/FlateDecode>>stream\n`),
+    z, Buffer.from('\nendstream endobj\ntrailer<</Root 1 0 R/Size 5>>\n%%EOF')]);
+}
+
+test('sandbox: a file that unpacks to a lot of work does not stop the server', async () => {
+  const docx = zipSync({ 'word/document.xml': strToU8('<w:p><w:t>a</w:t></w:p>'.repeat(1_500_000)) });
+  const list = [{ name: 'x.docx', data: Buffer.from(docx).toString('base64') }];
+  let r;
+  const blocked = await blockedWhile(async () => { r = await sandbox.readAttachments(list, {}); });
+  assert.equal(r.meta[0].kind, 'docx');
+  assert.ok(blocked < 500, `blocked ${blocked} ms`);
+  // and it is ended when it takes too long; the next job runs
+  const pdf = pdfWith('BT ET\n'.repeat(5_000_000));
+  const t = Date.now();
+  await assert.rejects(sandbox.runJob('pdfText', [pdf], { ms: 1000 }), e => e.code === 'too_complex');
+  assert.ok(Date.now() - t < 5000);
+  assert.equal((await sandbox.pdfText(pdfWith('BT ET'))).total, 1);
+  // the reason of a refusal comes through
+  await assert.rejects(sandbox.readAttachments([{ name: 'x.bin', data: 'AAAA' }], {}), e => e.code === 'unsupported_type' && e.file === 'x.bin');
+});
+
+function roomWith(...people) {
+  const room = new Room('r', { storage: { load: async () => null, save: async () => {} } });
+  const got = {};
+  for (const [sid, viewer] of people) {
+    got[sid] = [];
+    room.join(sid, { readyState: 1, send: m => got[sid].push(JSON.parse(m).t), close: code => got[sid].push('close ' + code) }, sid, null, viewer);
+  }
+  return { room, got, resyncs: sid => got[sid].filter(t => t === 'resync').length };
+}
+
+test('room: a viewer cannot make editors reload, but is still checked; one vote each; no votes ahead', () => {
+  const { room, resyncs } = roomWith(['ed', false], ['view', true], ['ed2', false]);
+  room.op('ed', { id: 'a', diff: {} });
+  room.check('view', { seq: 1, h: 'bad' });
+  room.check('ed', { seq: 1, h: 'good' });
+  assert.equal(resyncs('ed'), 0);
+  room.check('view', { seq: 1, h: 'bad' });
+  assert.deepEqual([resyncs('ed'), resyncs('view')], [0, 1]);
+  for (let i = 0; i < 5; i++) room.check('ed2', { seq: 1, h: 'other' });
+  assert.deepEqual([resyncs('ed'), resyncs('ed2')], [0, 5]);
+  // somebody whose state goes wrong later, without a new edit, is still found
+  room.check('ed2', { seq: 1, h: 'good' });
+  room.check('ed2', { seq: 1, h: 'broken' });
+  assert.deepEqual([resyncs('ed'), resyncs('ed2')], [0, 6]);
+  room.check('ed2', { seq: 2, h: 'future' });
+  assert.equal(room.checks.has(2), false);
+});
+
+test('room: edits without a snapshot and the catch-up tail are bounded', () => {
+  const { room, got } = roomWith(['ed', false]);
+  const MB = 1024 * 1024;
+  for (let i = 1; i <= 101; i++) room.op('ed', { id: 'o' + i, diff: {} }, MB);
+  assert.equal(room.ops.length, 100);
+  assert.ok(got.ed.includes('close 1008'));
+  room.snapshotFrom('ed', { seq: 100, xml: '<mxfile/>' });
+  clearTimeout(room.saveTimer);
+  assert.equal(room.ops.length, 16);
+  assert.equal(room.opBytes, 16 * MB);
+  assert.equal(room.sizes.size, 16);
+  // small edits: the tail is counted in edits, everything after the snapshot stays
+  const small = roomWith(['ed', false]).room;
+  for (let i = 1; i <= 700; i++) small.op('ed', { id: 'o' + i, diff: {} });
+  assert.equal(small.ops.length, 700);
+  small.snapshotFrom('ed', { seq: 650, xml: '<mxfile/>' });
+  clearTimeout(small.saveTimer);
+  assert.equal(small.ops[0].seq, 201);
+});
+
+test('history: a room has at most 500 named versions; automatic ones go on', async () => {
+  const names = Array.from({ length: 500 }, (_, i) => History.fileName(i + 1, i, 'v'));
+  const blobs = { list: async () => names, put: async (id, n) => names.push(n), del: async () => {} };
+  const h = new History('/nowhere', {}, blobs);
+  await assert.rejects(h.save('r', 1, 'x', 'one more'), /too many named versions/);
+  await h.save('r', 1, 'x');
+  assert.equal(names.length, 501);
+});

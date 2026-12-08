@@ -272,6 +272,7 @@
     unsupported_input: 'このモデルは添付した資料の種類（画像・PDF）を読めません',
     limit_all: 'AI の今日の利用上限（全体）に達しました',
     limit_user: 'AI の今日の利用上限（1 人ぶん）に達しました',
+    files_busy: '処理中の資料が多いため受け付けられませんでした。少し待ってからもう一度送ってください',
     timeout: 'AI が時間内に応答しませんでした。もう一度送るか、別のモデルを試してください',
   };
   // why the server refused attached files
@@ -285,6 +286,7 @@
     pdf_no_text: 'この PDF には文字がなく、画像にもできませんでした（スキャンした PDF は画像にして添付してください）',
     old_office: '古い形式（.doc / .xls / .ppt）は読めません。.docx / .xlsx / .pptx で保存し直してください',
     broken_file: '資料を開けませんでした（壊れているか、パスワード付きの可能性があります）',
+    too_complex: '資料の内容が多すぎて読めませんでした。必要なページだけにして添付してください',
     unsupported_type: 'この形式の資料は読めません',
   };
   let aiFileLimits = { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true };
@@ -303,7 +305,6 @@
       aiJpyPerUsd = cfg.ai.jpyPerUsd || null;
       if (typeof cfg.ai.confirmUsd === 'number') aiConfirmUsd = cfg.ai.confirmUsd;
       if (Array.isArray(cfg.ai.presets)) aiPresets = cfg.ai.presets;
-      aiAdminInstructions = cfg.ai.adminInstructions || null;
       if (!view) $('aiInstr').hidden = false;
     }
   } catch { /* no AI */ }
@@ -326,7 +327,8 @@
     aiLoaded = true;
     try {
       const r = await fetch(`/api/rooms/${room}/ai/chat?${q()}`, { cache: 'no-store' });
-      const { entries, session, instructions } = await r.json();
+      const { entries, session, instructions, adminInstructions } = await r.json();
+      aiAdminInstructions = adminInstructions || null;
       for (const e of entries || []) onAiEvent(e, true);
       renderSession(session || null);
       renderInstructions(instructions || null);

@@ -7,9 +7,9 @@
 // the name is self-declared. The day is the UTC day, as in the audit log.
 // The amounts are the same estimates as shown in the chat (list prices).
 //
-// What a model call will probably cost is held while it runs: requests sent at
-// the same moment from many rooms count at once, and a call whose usage never
-// arrives (the browser went away) is charged what was held.
+// The most a model call can cost (its longest answer) is held while it runs:
+// requests sent at the same moment from many rooms count at once. A call whose
+// usage never arrives (the browser went away) is charged by how long it ran.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { isIP } from 'node:net';
@@ -48,10 +48,11 @@ export function clientAddress(req, proxies = 0) {
 }
 
 export class Limits {
-  constructor(env, { dataDir, price, log = () => {}, now = Date.now }) {
+  constructor(env, { dataDir, price, maxOutput = 32000, log = () => {}, now = Date.now }) {
     this.all = amount(env, 'AI_LIMIT_USD_DAY', 10);
     this.user = amount(env, 'AI_LIMIT_USD_DAY_USER', 3);
     this.price = price || ASSUMED_PRICE;
+    this.maxOutput = maxOutput;
     this.file = path.join(dataDir, 'ai', 'spent-today.json');
     this.log = log;
     this.now = now;
@@ -101,19 +102,21 @@ export class Limits {
     return true;
   }
 
-  // Before a model call: holds its probable cost. -> { refused } or { done(usage) }
-  // done(usage) charges the real usage, done(null) what was held, done(false) nothing.
+  // Before a model call: holds the most it can cost. -> { refused } or { done(usage) }
+  // done(usage) charges the real usage, done(null) a guess from the time it ran (100 tokens/s, at least 2000), done(false) nothing.
   hold(key, tokens) {
     const refused = this.reached(key);
     if (refused) return { refused };
-    const usd = (tokens * this.price[2] + 2000 * this.price[1]) / 1e6;
+    const cost = output => (tokens * this.price[2] + output * this.price[1]) / 1e6;
+    const usd = cost(this.maxOutput), start = this.now();
     this.move(key, usd);
     let open = true;
     return { usd, done: usage => {
       if (!open) return;
       open = false;
       this.move(key, -usd);
-      if (usage !== false) this.add(key, usage ? costOf(usage, this.price) : usd);
+      if (usage !== false) this.add(key, usage ? costOf(usage, this.price)
+        : cost(Math.min(this.maxOutput, Math.max(2000, (this.now() - start) / 10))));
     } };
   }
   move(key, usd) {

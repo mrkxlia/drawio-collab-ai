@@ -61,7 +61,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | ファイル | 役割 |
 |---|---|
 | `server/ai/index.mjs` | AI の窓口：ツールを使うモデルの呼び出しを回し（最大 8 回）、依頼者へストリーミング（SSE）、部屋への共有（WebSocket）、チャット保存、監査ログ |
-| `server/ai/anthropic.mjs` / `openai-compat.mjs` / `mock.mjs` | モデルの接続先：Claude API と Bedrock（公式 SDK）／OpenAI 互換（fetch）／テスト用の台本 |
+| `server/ai/anthropic.mjs` / `openai-compat.mjs` / `responses.mjs` / `mock.mjs` | モデルの接続先：Claude API・Bedrock・Foundry の Claude（公式 SDK）／OpenAI 互換（fetch）／Foundry の GPT（Responses API、fetch）／テスト用の台本 |
 | `server/ai/tools.mjs` / `prompt.mjs` / `shapes.mjs` / `shapes.json` | ツール定義と引数の検査（スタイル・ラベル・ID・件数）、システムプロンプト、図形カタログと検索 |
 | `server/ai/layout.mjs` / `custom.mjs` | 提案の配置の点検（重なり・はみ出し）／管理者と部屋の指示、定型の依頼 |
 | `server/ai/official.mjs` | draw.io 本体の AI パネルの中継：設定（PreConfig.js の後ろに付ける）、受け付けるシステムプロンプト、出力の検査 |
@@ -70,6 +70,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | `server/ai/limits.mjs` | AI の 1 日の利用上限（全体と 1 人ごと） |
 | `server/ai/pricing.mjs` / `converse.mjs` | 料金の見積もり（Claude の単価の表と `AI_PRICE`）／Bedrock の Converse API（Claude 以外のモデル） |
 | `server/ai/attachments.mjs` | 添付した資料を AI に渡す形にする（画像・PDF はそのまま、Word / PowerPoint / Excel は文字と図形の位置に、テキストはそのまま。種類はファイルの中身で判定） |
+| `server/ai/sandbox.mjs` | 添付の解析を別スレッドで行う（時間・メモリ・同時件数の上限） |
 
 ### ブラウザ
 
@@ -99,7 +100,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 |---|---|
 | `tests/e2e/*.spec.mjs` | 複数人 E2E テスト |
 | `server/storage.test.mjs` | 保存先の単体テスト（偽の S3 で図と版の履歴） |
-| `server/review-fixes.test.mjs` | コードレビュー（2026-12-07）で直した点の単体テスト（保存先が読めない部屋、保存の同時実行、細工した Office ファイル、入れ子の循環） |
+| `server/review-fixes.test.mjs` | コードレビュー（2026-12-07）で直した点の単体テスト（保存先が読めない部屋、保存の同時実行、細工した Office ファイル・PDF、入れ子の循環、閲覧者の照合、溜められる編集と版の上限） |
 | `server/ai/ai.test.mjs` / `layout.test.mjs` | AI 部分の単体テスト（`npm run test:unit`。モデルの接続部分は偽のサーバーで検査）／配置の点検と指示・定型 |
 | `tests/fixtures/ai/` | 添付のテストに使う資料（pptx・docx・xlsx と、LibreOffice で変換した PDF・PNG・pptx）。`make.py` で作り直せます |
 

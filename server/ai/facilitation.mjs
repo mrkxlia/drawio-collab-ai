@@ -105,7 +105,7 @@ export class Sessions {
     if (this.cache.has(room)) return this.cache.get(room);
     let s = null;
     try { s = JSON.parse(await fs.readFile(this.file(room), 'utf8')); } catch { /* none */ }
-    this.cache.set(room, s);
+    if (s) this.cache.set(room, s);
     return s;
   }
   async save(room, s) {

@@ -12,6 +12,10 @@
 //             also appended to the op log so that a crash loses nothing
 
 const OP_TAIL = 500;          // ops kept for reconnect catch-up
+const TAIL_BYTES = 16 * 1024 * 1024; // ... and at most this much of them
+// Edits waiting for a snapshot. Clients send one every few edits; a connection
+// that only piles up edits is closed before it fills the memory and the disk.
+const MAX_WAITING_BYTES = 100 * 1024 * 1024;
 const RECENT_IDS = 2000;      // op ids remembered for de-duplication
 const CURSOR_BATCH_MS = 50;   // cursor positions are sent in batches
 const COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4',
@@ -33,6 +37,8 @@ export class Room {
     this.seq = 0;
     this.snapshot = { xml: EMPTY_XML, seq: 0 };
     this.ops = [];              // { seq, id, diff, sb, from }
+    this.sizes = new Map();     // seq -> bytes of the op
+    this.opBytes = 0;           // all of this.ops
     this.recentIds = new Map(); // op id -> seq
     this.checks = new Map();    // seq -> { h, sid } reported first
     this.colorIdx = 0;
@@ -62,7 +68,7 @@ export class Room {
         this.snapshot.seq = saved.snapshotSeq;
         this.ops = saved.ops;
         this.seq = saved.ops.length ? saved.ops[saved.ops.length - 1].seq : saved.snapshotSeq;
-        for (const o of saved.ops) this.recentIds.set(o.id, o.seq);
+        for (const o of saved.ops) { this.recentIds.set(o.id, o.seq); this.count(o.seq, JSON.stringify(o).length); }
         if (saved.ops.length) this.log('recovered', this.id, saved.ops.length + ' ops after seq ' + saved.snapshotSeq);
       }
     } catch (e) {
@@ -112,7 +118,12 @@ export class Room {
     this.broadcast({ t: 'peers', peers: this.peers() });
   }
 
-  op(sid, msg) {
+  count(seq, bytes) {
+    this.sizes.set(seq, bytes);
+    this.opBytes += bytes;
+  }
+
+  op(sid, msg, bytes = JSON.stringify(msg).length) {
     const c = this.clients.get(sid);
     if (!c || c.viewer || typeof msg.id !== 'string' || !msg.diff) return;
 
@@ -121,10 +132,16 @@ export class Room {
       this.send(c.ws, { t: 'ack', id: msg.id, seq: this.recentIds.get(msg.id) });
       return;
     }
+    if (this.opBytes + bytes > MAX_WAITING_BYTES) {
+      this.log('too many unsaved edits', this.id, sid);
+      c.ws.close(1008, 'too many unsaved edits');
+      return;
+    }
     const seq = ++this.seq;
     const op = { seq, id: msg.id, diff: msg.diff, from: sid };
     if (msg.sb) op.sb = msg.sb;
     this.ops.push(op);
+    this.count(seq, bytes);
     this.recentIds.set(msg.id, seq);
     if (this.recentIds.size > RECENT_IDS) {
       this.recentIds.delete(this.recentIds.keys().next().value);
@@ -167,12 +184,25 @@ export class Room {
   // that differs from the majority is told to resync.
   check(sid, msg) {
     const c = this.clients.get(sid);
-    if (!c || !Number.isInteger(msg.seq) || typeof msg.h !== 'string') return;
+    if (!c || !Number.isInteger(msg.seq) || msg.seq > this.seq || typeof msg.h !== 'string') return;
     let entry = this.checks.get(msg.seq);
+    // A viewer is compared with the editors but has no vote: a view link must
+    // not be able to make editors reload.
+    if (c.viewer) {
+      if (entry && entry.votes.size && !entry.votes.has(msg.h)) this.send(c.ws, { t: 'resync' });
+      return;
+    }
     if (!entry) {
       entry = { votes: new Map(), sids: new Map() };
       this.checks.set(msg.seq, entry);
       if (this.checks.size > 200) this.checks.delete(this.checks.keys().next().value);
+    }
+    // one vote each: a later report replaces the earlier one
+    const before = entry.sids.get(sid);
+    if (before === msg.h) return;
+    if (before !== undefined) {
+      entry.votes.set(before, entry.votes.get(before) - 1);
+      if (!entry.votes.get(before)) entry.votes.delete(before);
     }
     entry.votes.set(msg.h, (entry.votes.get(msg.h) || 0) + 1);
     entry.sids.set(sid, msg.h);
@@ -194,10 +224,14 @@ export class Room {
   }
 
   trim() {
-    // Keep every op after the snapshot, and at least OP_TAIL ops for catch-up.
-    const keepFrom = Math.min(this.snapshot.seq + 1, this.seq - OP_TAIL + 1);
+    // Keep every op after the snapshot, and before it a tail for catch-up.
     let i = 0;
-    while (i < this.ops.length && this.ops[i].seq < keepFrom) i++;
+    while (i < this.ops.length && this.ops[i].seq <= this.snapshot.seq &&
+        (this.ops[i].seq <= this.seq - OP_TAIL || this.opBytes > TAIL_BYTES)) {
+      this.opBytes -= this.sizes.get(this.ops[i].seq) || 0;
+      this.sizes.delete(this.ops[i].seq);
+      i++;
+    }
     if (i) this.ops.splice(0, i);
   }
 

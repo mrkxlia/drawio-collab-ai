@@ -14,7 +14,8 @@ import { TOOLS, checkEditCells } from './tools.mjs';
 import { searchShapes, shapeCount } from './shapes.mjs';
 import { SYSTEM_PROMPT, FACILITATION_PROMPT } from './prompt.mjs';
 import { Sessions, SESSION_TOOL, newSession, applySessionUpdate, sessionBlock } from './facilitation.mjs';
-import { checkAttachmentList, readAttachments, AttachmentError, LIMITS } from './attachments.mjs';
+import { checkAttachmentList, AttachmentError, LIMITS } from './attachments.mjs';
+import { readAttachments } from './sandbox.mjs';
 import { priceFor, costOf } from './pricing.mjs';
 import { Limits } from './limits.mjs';
 import { preparePdfs, viewPages, VIEW_PAGES_TOOL, convertOffice } from './documents.mjs';
@@ -39,6 +40,9 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     } else if (kind === 'bedrock-converse') {
       const { createConverseProvider } = await import('./converse.mjs');
       provider = await createConverseProvider(env);
+    } else if (kind === 'foundry-gpt') {
+      const { createFoundryGptProvider } = await import('./responses.mjs');
+      provider = createFoundryGptProvider(env);
     } else if (kind === 'openai' || kind === 'gpt' || kind === 'gemini') {
       const { createOpenAiProvider } = await import('./openai-compat.mjs');
       provider = createOpenAiProvider(env, { preset: kind === 'openai' ? null : kind });
@@ -63,7 +67,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   // what the AI may cost per day (ADR 0027); a wrong setting turns the AI off, not the limit
   let limits = null;
   if (provider) {
-    try { limits = await new Limits(env, { dataDir, price: price.price, log }).load(); } catch (e) {
+    try { limits = await new Limits(env, { dataDir, price: price.price, maxOutput: provider.maxTokens, log }).load(); } catch (e) {
       log('AI disabled:', e.message);
       provider = null;
     }
@@ -103,7 +107,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   const auditDir = path.join(dataDir, 'audit');
 
   // ---------- shared chat ----------
-  async function chatOf(room) {
+  // keep: false = only reading (a room that does not exist must not stay in memory)
+  async function chatOf(room, keep = true) {
     let list = chats.get(room);
     if (!list) {
       list = [];
@@ -111,7 +116,9 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
         const lines = (await fs.readFile(path.join(chatDir, room + '.jsonl'), 'utf8')).split('\n').filter(Boolean);
         for (const l of lines.slice(-CHAT_KEEP)) { try { list.push(JSON.parse(l)); } catch { /* skip */ } }
       } catch { /* none yet */ }
-      chats.set(room, list);
+      // somebody else may have loaded it meanwhile
+      if (chats.has(room)) return chats.get(room);
+      if (keep) chats.set(room, list);
     }
     return list;
   }
@@ -194,7 +201,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   const defaultReading = env.AI_DOC_READING === 'images' || env.AI_DOC_READING === 'native' ? 'images' : 'auto';
   async function readFiles(res, body) {
     try {
-      const attached = readAttachments(body.attachments, { pdf: !provider.accepts || provider.accepts.pdf !== false,
+      const attached = await readAttachments(body.attachments, { pdf: !provider.accepts || provider.accepts.pdf !== false,
         image: !provider.accepts || provider.accepts.image !== false, office: !!converter && canTakePdf });
       attached.blocks = await convertOffice(attached.blocks, converter, { canReadPdf: !provider.accepts || provider.accepts.pdf !== false });
       if (!canTakePdf) {
@@ -225,14 +232,15 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   const chargeHeld = code => (code === 'aborted' || code === 'timeout' ? null : false);
 
   // ---------- POST /api/rooms/:room/ai ----------
-  async function run(req, res, { room, user, body }) {
+  async function run(req, res, { room, user, body, filesRead = () => {} }) {
     const bad = checkRequest(body);
     if (bad) return sendJson(res, bad === 'too_large' || bad === 'too_many_files' ? 413 : 400, { error: bad });
     const who = Limits.key(user);
     const over = limits.reached(who);
     if (over) { refuseLimit(room, user, who, over); return sendJson(res, 429, over); }
     const attached = await readFiles(res, body);
-    if (!attached) return;
+    if (!attached || res.destroyed) return; // (the person left while the files were read)
+    filesRead();
     // facilitation mode: a new session (facilitate: { goal }) or the open one of the room
     let session = await sessions.get(room);
     if (body.facilitate) session = newSession(body.facilitate.goal, String(user.name || 'guest'));
@@ -588,17 +596,17 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       // the browser shows tokens and the estimated cost (priced: whether a list price is known)
       priced: !!price.price, ...(jpyPerUsd ? { jpyPerUsd } : {}), ...(official ? { officialPanel: true } : {}),
       confirmUsd: Number(env.AI_CONFIRM_USD ?? 0.3),
-      // preset requests and the admin instructions (shown in the panel, ADR 0024)
-      presets: admin.presets, adminInstructions: admin.instructions || null,
+      presets: admin.presets, // preset requests (ADR 0024)
       // what the browser may attach (checked again here)
       files: provider ? { max: LIMITS.files, totalBytes: LIMITS.totalBytes, imageBytes: LIMITS.imageBytes,
         pdf: canTakePdf,
         // Office through the converter: old formats (.doc .xls .ppt) too
         office: !!converter && canTakePdf,
         image: !provider.accepts || provider.accepts.image !== false } : null }),
-    chat: async room => (await chatOf(room)).slice(-100),
+    chat: async room => (await chatOf(room, false)).slice(-100),
     session: room => sessions.get(room),
     instructions: room => roomInstr.get(room),
+    adminInstructions: admin.instructions || null, // shown to the people of a room
     // POST /api/rooms/:room/ai/instructions { text }: the room's instructions ('' removes them)
     async setInstructions(req, res, { room, user, body }) {
       if (!body || typeof body.text !== 'string' || body.text.length > MAX_ROOM) return sendJson(res, 400, { error: `text must be at most ${MAX_ROOM} characters` });

@@ -45,14 +45,14 @@
 
 | 変数 | 既定 | 意味 |
 |---|---|---|
-| `AI_PROVIDER` | `ANTHROPIC_API_KEY` があれば `anthropic`、なければ無効 | `anthropic`（Claude API。`AI_BASE_URL` で LiteLLM など Messages API を話す中継にも）／`bedrock`（Amazon Bedrock の Claude）／`bedrock-converse`（Bedrock の Converse API。GPT・Nova・gpt-oss・Qwen・Mistral・Kimi・Gemma・Claude などのモデル）／`foundry`（Microsoft Foundry の Claude）／`gpt`（OpenAI の API。`AI_API_KEY`・`AI_MODEL`）／`gemini`（Google の Gemini、OpenAI 互換の窓口。`AI_API_KEY`・`AI_MODEL`）／`openai`（OpenAI 互換：Azure OpenAI・Foundry のモデル・LiteLLM・Ollama・vLLM など）／`off` |
+| `AI_PROVIDER` | `ANTHROPIC_API_KEY` があれば `anthropic`、なければ無効 | `anthropic`（Claude API。`AI_BASE_URL` で LiteLLM など Messages API を話す中継にも）／`bedrock`（Amazon Bedrock の Claude）／`bedrock-converse`（Bedrock の Converse API。GPT・Nova・gpt-oss・Qwen・Mistral・Kimi・Gemma・Claude などのモデル）／`foundry`（Azure Foundry の Claude）／`foundry-gpt`（Azure Foundry の GPT、Responses API）／`gpt`（OpenAI の API。`AI_API_KEY`・`AI_MODEL`）／`gemini`（Google の Gemini、OpenAI 互換の窓口。`AI_API_KEY`・`AI_MODEL`）／`openai`（OpenAI 互換の Chat Completions：LiteLLM・Ollama・vLLM など）／`off` |
 | `ANTHROPIC_API_KEY` | ― | `anthropic` のキー（`ANTHROPIC_AUTH_TOKEN` や `ant auth login` のプロファイルでも可） |
-| `AI_MODEL` | `claude-sonnet-5-5`（bedrock は `anthropic.claude-sonnet-5-5`） | モデル。`openai` では必須 |
-| `AI_EFFORT` | `medium` | 考える深さ（`low`〜`max`。Claude のみ） |
+| `AI_MODEL` | `claude-sonnet-5-5`（bedrock は `anthropic.claude-sonnet-5-5`） | モデル。Foundry ではデプロイ名。`foundry-gpt`・`gpt`・`gemini`・`openai` では必須 |
+| `AI_EFFORT` | `medium` | 考える深さ（`low`〜`max`）。Claude と `foundry-gpt`。`foundry-gpt` では、設定しなければモデルの既定（使える値はモデルで違う） |
 | `AWS_REGION`（または `AI_AWS_REGION`） | ― | `bedrock` のリージョン。資格情報は AWS の標準の順（IAM ロール・プロファイル・環境変数） |
 | `AI_BEDROCK_ENDPOINT` | モデル ID が `jp.` `global.` `us.` などで始まれば `invoke`、それ以外は `mantle` | `bedrock` の呼び出し口。`mantle`（Bedrock の Messages API）／`invoke`（InvokeModel。推論プロファイル ID はこちらでだけ使えます） |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_API_KEY_HEADER` | ― / ― / `authorization` | `openai` の接続先（例 `http://localhost:11434/v1`）とキー。Azure OpenAI は `AI_API_KEY_HEADER=api-key` |
-| `AI_FOUNDRY_RESOURCE` / `AI_API_KEY` | ― | `foundry` のリソース名（`https://<名前>.services.ai.azure.com/anthropic/`。`AI_BASE_URL` で URL を直接指定も可）とキー |
+| `AI_FOUNDRY_RESOURCE` / `AI_API_KEY` | ― | `foundry`・`foundry-gpt` のリソース名（`https://<名前>.services.ai.azure.com` の `<名前>`。`AI_BASE_URL` で URL を直接指定も可）とキー |
 
 ## AI：資料の読み方
 

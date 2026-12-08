@@ -33,11 +33,10 @@ export async function createClaudeProvider(env, { bedrock = false, foundry = fal
     try { mod = await import('@anthropic-ai/foundry-sdk'); } catch {
       throw new Error('AI_PROVIDER=foundry needs the optional package @anthropic-ai/foundry-sdk (npm install @anthropic-ai/foundry-sdk)');
     }
-    // the Foundry resource name (https://<resource>.services.ai.azure.com/anthropic/) or its base URL,
-    // and the key (or ANTHROPIC_FOUNDRY_RESOURCE / _BASE_URL / _API_KEY in the environment)
-    const resource = env.AI_FOUNDRY_RESOURCE || env.ANTHROPIC_FOUNDRY_RESOURCE;
-    const baseURL = env.AI_BASE_URL || env.ANTHROPIC_FOUNDRY_BASE_URL;
-    const apiKey = env.AI_API_KEY || env.ANTHROPIC_FOUNDRY_API_KEY;
+    // the Foundry resource name (https://<resource>.services.ai.azure.com/anthropic/) or its base URL, and the key
+    const resource = env.AI_FOUNDRY_RESOURCE;
+    const baseURL = env.AI_BASE_URL;
+    const apiKey = env.AI_API_KEY;
     if (!resource && !baseURL) throw new Error('AI_PROVIDER=foundry needs AI_FOUNDRY_RESOURCE (or AI_BASE_URL)');
     if (!apiKey) throw new Error('AI_PROVIDER=foundry needs AI_API_KEY (the Foundry key)');
     client = new mod.AnthropicFoundry({ apiKey, ...(baseURL ? { baseURL } : { resource }),
@@ -62,6 +61,7 @@ export async function createClaudeProvider(env, { bedrock = false, foundry = fal
   return {
     name: bedrock ? 'bedrock' : foundry ? 'foundry' : 'anthropic',
     model,
+    maxTokens,
     accepts: { image: true, pdf: true },
     endpoint, // bedrock only: 'mantle' or 'invoke'
     // the exact input tokens of a request (the Claude API and Foundry; Bedrock's

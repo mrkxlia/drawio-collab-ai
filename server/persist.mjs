@@ -79,6 +79,8 @@ export class OpLog {
 // diagram changes; named versions are kept for good. Automatic versions are
 // thinned out: all from the last day, then one per hour for a week, then one
 // per day, at most HISTORY_MAX_AUTO in total.
+// Named versions are never deleted, so a room can only have so many.
+const MAX_NAMED = 500;
 const LABEL_RE = /[^\p{L}\p{N} _.-]/gu;
 
 export class History {
@@ -121,6 +123,7 @@ export class History {
   async save(id, seq, xml, label = null, now = Date.now()) {
     label = label ? History.cleanLabel(label) || 'version' : null;
     assertRoomId(id);
+    if (label && (await this.list(id)).filter(v => v.label).length >= MAX_NAMED) throw new Error('too many named versions');
     const name = History.fileName(now, seq, label);
     await this.blobs.put(id, name, xml);
     if (!label) {

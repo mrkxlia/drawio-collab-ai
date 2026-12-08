@@ -20,13 +20,32 @@
 |---|---|
 | Claude API | `ANTHROPIC_API_KEY=...` |
 | Amazon Bedrock の Claude | `AI_PROVIDER=bedrock`、`AWS_REGION=ap-northeast-1`、`AI_MODEL=jp.anthropic.claude-sonnet-4-6`（キー不要、IAM の権限を使う） |
+| Azure Foundry の Claude | `AI_PROVIDER=foundry`、`AI_FOUNDRY_RESOURCE=<リソース名>`、`AI_API_KEY=...`、`AI_MODEL=<デプロイ名>` |
+| Azure Foundry の GPT | `AI_PROVIDER=foundry-gpt`、ほかは上と同じ（`AI_PRICE` も。[下の説明](#azure-foundry)） |
 | OpenAI | `AI_PROVIDER=gpt`、`AI_API_KEY=...`、`AI_MODEL=...` |
 | Google Gemini | `AI_PROVIDER=gemini`、`AI_API_KEY=...`、`AI_MODEL=...` |
 | Ollama・LiteLLM など OpenAI 互換 | `AI_PROVIDER=openai`、`AI_BASE_URL=http://localhost:11434/v1`、`AI_MODEL=...` |
 
-Docker では、`.env` に書くだけで渡るのは `ANTHROPIC_API_KEY` です。ほかの変数は `docker-compose.yml` の `environment` に足します。コンテナの中の `localhost` はコンテナ自身なので、ホストで動く Ollama などには別のアドレスを指定します。
+Docker では、`.env` に書くだけで渡るのは `ANTHROPIC_API_KEY`、`AI_PROVIDER`、`AI_MODEL`、`AI_API_KEY`、`AI_FOUNDRY_RESOURCE`、`AI_BASE_URL`、`AI_EFFORT`、`AI_PRICE` と、1 日の上限です。ほかの変数は `docker-compose.yml` の `environment` に足します。コンテナの中の `localhost` はコンテナ自身なので、ホストで動く Ollama などには別のアドレスを指定します。
 
 ほかの接続先と細かい設定は [CONFIGURATION.md](CONFIGURATION.md#ai接続先とモデル) にあります。実機で確かめた組み合わせは[下の表](#モデルごとの確認状況)です。
+
+### Azure Foundry
+
+Foundry でモデルをデプロイし、`.env` に書きます。リソース名は、エンドポイント `https://<リソース名>.services.ai.azure.com` の `<リソース名>` の部分です。
+
+```
+AI_PROVIDER=foundry-gpt
+AI_FOUNDRY_RESOURCE=my-resource
+AI_API_KEY=...
+AI_MODEL=my-gpt-deployment
+AI_PRICE=入力,出力,キャッシュ書き込み,キャッシュ読み込み
+```
+
+- Claude を使うときは `AI_PROVIDER=foundry` にして、`AI_MODEL` を Claude のデプロイ名にします。使えるのはどちらか一方で、切り替えるには設定を変えて起動し直します
+- **GPT では `AI_PRICE` も設定してください**（100 万トークンあたりの USD。数字だけをカンマで区切る）。設定しないと画面に料金が出ず、1 日の上限は入力 $3・出力 $15 と仮定して数えます。Claude も、デプロイ名にモデル名（`claude-sonnet-5-5` など）が入っていなければ同じです
+- GPT は Responses API で呼びます。会話を Azure に保存しない指定（`store: false`）で送ります
+- 認証は API キーだけです。Entra ID（マネージド ID）には対応していないので、Entra ID が必須の Claude Mythos は使えません
 
 ## 頼んでから反映するまで
 
@@ -107,7 +126,7 @@ AI の提案の線は、ブラウザが図形（アイコンの下のラベル�
 | Bedrock の Claude Sonnet 4.6 | 実機で確認（東京リージョン）。仕上がりが最も良い |
 | Bedrock（`bedrock-converse`）の Amazon Nova 2 Lite、gpt-oss-120b、Qwen3-VL 235B | 実機で提案まで確認。枠の名前の位置や図形の重なりが崩れることがある |
 | LiteLLM（1.108.15）越しの Nova と Claude | 実機で確認 |
-| Claude API 直、Claude 5 系、Azure OpenAI、Ollama、Foundry | 未確認（偽のサーバーでのテストのみ） |
+| Claude API 直、Claude 5 系、Ollama、Azure Foundry（Claude・GPT） | 未確認（偽のサーバーでのテストのみ） |
 
 - Bedrock（2026-12-05）：`AI_PROVIDER=bedrock AWS_REGION=ap-northeast-1 AI_MODEL=jp.anthropic.claude-sonnet-4-6` で提案・プレビュー・適用まで動きました。同じアカウントでも Claude 5 系（`sonnet-5-5` など）は「not available for this account」で使えないことがあり、Mantle の呼び出し口が使えないこともあります。その場合は使えるモデルの推論プロファイル ID を `AI_MODEL` に指定してください。確認には `aws bedrock list-inference-profiles` が使えます
 - Docker イメージには Bedrock 用の AWS SDK（任意の依存）も入ります。不要なら Dockerfile の `npm ci` に `--omit=optional` を付けると小さくなります

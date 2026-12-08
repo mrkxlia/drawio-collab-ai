@@ -6,7 +6,7 @@
 
 - draw.io 本体は無改造で、draw.io 社のクラウドは使いません
 - サーバーは Node.js 1 プロセス。データベースは不要です
-- AI は Claude・Amazon Bedrock・OpenAI・Gemini・Ollama などから選べます（使わなくても動きます）
+- AI は Claude・Amazon Bedrock・Azure Foundry（Claude と GPT）・OpenAI・Gemini・Ollama などから選べます（使わなくても動きます）
 
 > **PoC（試作）です。** 既定ではログインがなく、アドレスを知っている人は誰でも編集できます。インターネットに出す前に[外部に公開する](#外部に公開する)を読んでください。
 
@@ -60,7 +60,7 @@ npm start
 ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-Docker を使わないときは、環境変数として渡します。Bedrock など他の接続先は [docs/AI.md](docs/AI.md#使い始める) を見てください。
+Docker を使わないときは、環境変数として渡します。Azure Foundry や Bedrock など、他の接続先は [docs/AI.md](docs/AI.md#使い始める) を見てください。
 
 ## 外部に公開する
 

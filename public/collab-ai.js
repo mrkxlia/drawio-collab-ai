@@ -477,16 +477,6 @@
         } else if (o.op === 'update') {
           var c = cellOf(o.id);
           if (!c) fail(i, '対象が見つかりません');
-          if (o.label !== undefined) {
-            var v = labelValue(o.label, c.style);
-            if (c.value != null && typeof c.value === 'object') {
-              var node = c.value.cloneNode(true);
-              node.setAttribute('label', v);
-              m.setValue(c, node);
-            } else {
-              m.setValue(c, v);
-            }
-          }
           if (o.style_set || o.style_unset) {
             var list = styleList(c.style);
             var set = o.style_set || {};
@@ -499,6 +489,17 @@
             var unset = o.style_unset || [];
             list = list.filter(function (e) { return unset.indexOf(e[0]) < 0; });
             m.setStyle(c, styleString(list) || null);
+          }
+          // after the style: it decides whether the label is HTML and must be escaped
+          if (o.label !== undefined) {
+            var v = labelValue(o.label, c.style);
+            if (c.value != null && typeof c.value === 'object') {
+              var node = c.value.cloneNode(true);
+              node.setAttribute('label', v);
+              m.setValue(c, node);
+            } else {
+              m.setValue(c, v);
+            }
           }
           if (c.vertex && (o.x !== undefined || o.y !== undefined || o.w !== undefined || o.h !== undefined)) {
             var g = c.geometry ? c.geometry.clone() : new mxGeometry();

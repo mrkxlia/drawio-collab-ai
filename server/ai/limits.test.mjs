@@ -39,7 +39,7 @@ test('limits: per person, then for everybody; a new day starts at zero', async t
 });
 
 test('limits: calls running at the same time count at once; cut-off calls are charged', async t => {
-  const l = await make(tmp(t), { AI_LIMIT_USD_DAY: '1', AI_LIMIT_USD_DAY_USER: '0' }, { price: [0, 100, 0, 0] }); // 0.2 USD held per call
+  const l = await make(tmp(t), { AI_LIMIT_USD_DAY: '1', AI_LIMIT_USD_DAY_USER: '0' }, { price: [0, 100, 0, 0], maxOutput: 2000 }); // 0.2 USD held per call
   const held = [];
   for (let i = 0; i < 20; i++) { const h = l.hold('ip:' + i, 0); if (!h.refused) held.push(h); }
   assert.equal(held.length, 5);
@@ -51,6 +51,22 @@ test('limits: calls running at the same time count at once; cut-off calls are ch
   held.slice(2).forEach(h => h.done({ output: 100 }));
   assert.ok(Math.abs(l.held.all) < 1e-9);
   assert.equal(l.held.users.size, 0);
+});
+
+test('limits: the longest answer is held; a cut-off call costs by the time it ran', async t => {
+  let now = Date.parse('2026-12-07T10:00:00Z');
+  const l = await make(tmp(t), {}, { price: [0, 10, 0, 0], now: () => now }); // 32000 tokens = 0.32 USD
+  const held = [];
+  for (let i = 0; i < 100; i++) { const h = l.hold('ip:a', 0); if (!h.refused) held.push(h); }
+  assert.equal(held.length, 10); // at most one call over the 3 USD of one person
+  held[0].done(null);
+  assert.ok(Math.abs(l.spent.all - 0.02) < 1e-9); // stopped at once: 2000 tokens
+  now += 100_000;
+  held[1].done(null);
+  assert.ok(Math.abs(l.spent.all - 0.12) < 1e-9); // 100 s: 10000 tokens
+  now += 900_000;
+  held[2].done(null);
+  assert.ok(Math.abs(l.spent.all - 0.44) < 1e-9); // never more than the longest answer
 });
 
 test('limits: today\'s amounts survive a restart, yesterday\'s and broken files do not matter', async t => {

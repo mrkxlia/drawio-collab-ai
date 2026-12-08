@@ -76,7 +76,7 @@ PDF を「文字＋ページ画像」に変えるので、画像を読めるモ�
 AI_PROVIDER=gpt     AI_API_KEY=…  AI_MODEL=<OpenAI のモデル ID>     # OpenAI の API
 AI_PROVIDER=gemini  AI_API_KEY=…  AI_MODEL=<Gemini のモデル ID>     # Google の OpenAI 互換の窓口
 AI_PROVIDER=bedrock-converse  AI_MODEL=<Bedrock のモデル ID>       # Bedrock の GPT・Qwen・Nova など
-AI_PROVIDER=openai  AI_BASE_URL=…  AI_API_VERSION=…  AI_API_KEY_HEADER=api-key   # Azure OpenAI の GPT
+AI_PROVIDER=foundry-gpt  AI_FOUNDRY_RESOURCE=…  AI_API_KEY=…  AI_MODEL=<デプロイ名>   # Azure Foundry の GPT
 ```
 
 実機での確認（2026-12-06、同じ 51 ページの PDF、東京の Bedrock）：

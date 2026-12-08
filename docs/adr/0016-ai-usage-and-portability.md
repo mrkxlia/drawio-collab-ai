@@ -66,3 +66,13 @@
 - PDF はサーバーで「文字＋ページ画像」に変えるので、画像を読めるモデルならどれでも使える（[0021](0021-document-reading.md)）。ページ画像の渡し方・画像を読めないモデル・応答しないモデル（時間制限 `AI_TIMEOUT_SEC`）の違いもサーバーが吸収する
 - 実機：Bedrock の gpt-oss-120b と Qwen3-VL で、PDF からの描き起こしまで動いた。Bedrock の GPT-5.x／6 系はこのアカウントでは使えず、Gemma は応答しなかった。OpenAI の API と Gemini はキーがなく、偽のサーバーでの契約テストまで（docs/DOC-INGEST.md の「他のモデル」）
 
+## 追記（2026-12-07）：Azure Foundry の GPT を Responses API で
+
+利用者の要望：「Azure Foundry の GPT や Claude も使えるようにして」。Claude は `foundry` で接続済み。GPT は `openai`（Chat Completions）でつなぐ想定だったが、Microsoft の文書では、新しい GPT はツールを Chat Completions で使えない（gpt-6-astra・gpt-6.1-sol・gpt-6.2 系は Responses API だけ、gpt-6-sol などは `reasoning_effort` が `none` のときだけ）。
+
+- `AI_PROVIDER=foundry-gpt` を足し、Responses API で呼ぶ（`server/ai/responses.mjs`、`fetch` だけで依存は増やさない）
+- `store: false` で送り、モデルの出力（暗号化された推論を含む）をそのまま次の呼び出しに付ける。これは Microsoft と OpenAI の文書の指定どおり
+- ツールの結果の画像は、結果の後ろのメッセージに置く（Azure の文書にあるのは文字の結果だけ）
+- 選ばなかった案：`foundry` だけにしてデプロイ名から Claude か GPT かを当てる（デプロイ名は自由に付けられるので外れる）、画面でモデルを選ぶ（頼まれていない）、Entra ID の認証（依存が増える。必要になったら足す）
+- 残ること：Azure の環境がなく、実機では未確認（確信度：中）。`gpt`（OpenAI 直）は Chat Completions のままなので、同じ新しいモデルではツールが使えない見込み
+- 確かめ方：単体テスト `server/ai/responses.test.mjs`

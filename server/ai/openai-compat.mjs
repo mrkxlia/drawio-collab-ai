@@ -52,7 +52,7 @@ function toOpenAiMessages(system, messages) {
 }
 
 // Reads "data: ..." lines of a server-sent event stream.
-async function* sseData(body) {
+export async function* sseData(body) {
   const decoder = new TextDecoder();
   let buf = '';
   for await (const chunk of body) {
@@ -65,6 +65,18 @@ async function* sseData(body) {
     }
   }
   if (buf.startsWith('data:')) yield buf.slice(5).trim();
+}
+
+// error kinds for the client (no upstream text: it can contain anything)
+export function classifyHttp(e) {
+  if (e && e.name === 'TimeoutError') return { code: 'timeout', retryable: true };
+  if (e && e.name === 'AbortError') return { code: 'aborted', retryable: false };
+  const status = e && typeof e.status === 'number' ? e.status : null;
+  if (status === 429) return { code: 'rate_limited', retryable: true };
+  if (status === 401 || status === 403) return { code: 'auth', retryable: false };
+  if (status && status < 500) return { code: 'bad_request', retryable: false };
+  if (status) return { code: 'upstream', retryable: true };
+  return { code: 'connection', retryable: true };
 }
 
 // Presets (AI_PROVIDER): the same adapter with the service's address and quirks
@@ -105,6 +117,7 @@ export function createOpenAiProvider(env, { fetchImpl = fetch, preset = null } =
   return {
     name: preset || 'openai',
     // images as data URLs (the model must support vision); no PDF input
+    maxTokens,
     accepts: { image: true, pdf: false },
     model,
     async turn({ system, tools, messages, signal, onText }) {
@@ -178,16 +191,7 @@ export function createOpenAiProvider(env, { fetchImpl = fetch, preset = null } =
       return { content, stop, stopDetails: null, usage };
       } catch (e) { throw call.timedOut(e); }
     },
-    classify(e) {
-      if (e && e.name === 'TimeoutError') return { code: 'timeout', retryable: true };
-      if (e && e.name === 'AbortError') return { code: 'aborted', retryable: false };
-      const status = e && typeof e.status === 'number' ? e.status : null;
-      if (status === 429) return { code: 'rate_limited', retryable: true };
-      if (status === 401 || status === 403) return { code: 'auth', retryable: false };
-      if (status && status < 500) return { code: 'bad_request', retryable: false };
-      if (status) return { code: 'upstream', retryable: true };
-      return { code: 'connection', retryable: true };
-    },
+    classify: classifyHttp,
   };
 }
 

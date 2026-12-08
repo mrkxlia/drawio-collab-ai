@@ -78,6 +78,7 @@ export async function createConverseProvider(env, { client: injected } = {}) {
   return {
     name: 'bedrock-converse',
     model,
+    maxTokens,
     accepts: { image: true, pdf: true },
     async turn({ system, tools, messages, signal, onText }) {
       const input = {

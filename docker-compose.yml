@@ -14,11 +14,20 @@ services:
       AI_OFFICE_CONVERTER_URL: http://office-converter:3000
       # .env に書くと AI が有効になる（空なら無効）
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # ほかの接続先（Azure Foundry など、docs/AI.md）。.env に書いたものだけがコンテナに渡る
+      AI_PROVIDER:
+      AI_MODEL:
+      AI_API_KEY:
+      AI_FOUNDRY_RESOURCE:
+      AI_BASE_URL:
+      AI_EFFORT:
+      AI_PRICE:
       # AI の 1 日の利用上限（USD）。全体と 1 人ごと。0 で無効。.env で変えられる
       AI_LIMIT_USD_DAY: ${AI_LIMIT_USD_DAY:-10}
       AI_LIMIT_USD_DAY_USER: ${AI_LIMIT_USD_DAY_USER:-3}
     depends_on:
       - office-converter
+    networks: [default, converter]
     # STORAGE=graph と GRAPH_* を設定すると SharePoint に保存（未検証）
     # TRUST_ALB_HEADERS=1 / AWS_REGION / ALB_ARN で ALB+Cognito の認証結果を使用
     # ACCESS_MODE=link で共有リンク（編集用／閲覧用）を持つ人だけが開ける。ROOM_SECRET は未設定なら /data/.room-secret に生成
@@ -36,8 +45,14 @@ services:
   office-converter:
     image: gotenberg/gotenberg:9.9.3
     restart: unless-stopped
+    # 外に出られないネットワーク：ファイルの中のリンクを取りに行かせない
+    networks: [converter]
     # LibreOffice の変換だけを使う：Chromium（URL を取りに行ける）と webhook（結果を任意の URL に送る）は止める
     command: ["gotenberg", "--chromium-disable-routes=true", "--chromium-auto-start=false", "--webhook-disable=true", "--api-timeout=60s"]
+
+networks:
+  converter:
+    internal: true
 
 volumes:
   # ホストのフォルダーに置く場合は docs/DEPLOY.md（所有者を uid 1000 にする）

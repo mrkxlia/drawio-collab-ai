@@ -82,12 +82,12 @@ export class RoomInstructions {
     let v = null;
     try { v = JSON.parse(await fs.readFile(this.file(room), 'utf8')); } catch { /* none */ }
     if (v && typeof v.text !== 'string') v = null;
-    this.cache.set(room, v);
+    if (v) this.cache.set(room, v);
     return v;
   }
   async set(room, text, by) {
     const v = clean(text, MAX_ROOM) ? { text: clean(text, MAX_ROOM), by: clean(by || '', 40), at: Date.now() } : null;
-    this.cache.set(room, v);
+    if (v) this.cache.set(room, v); else this.cache.delete(room);
     await fs.mkdir(this.dir, { recursive: true });
     if (v) await fs.writeFile(this.file(room), JSON.stringify(v));
     else await fs.rm(this.file(room), { force: true });

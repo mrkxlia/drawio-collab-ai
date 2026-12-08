@@ -13,7 +13,7 @@ import { OpLog, History } from './persist.mjs';
 import { createAccess } from './access.mjs';
 import { validateMessage, RateLimiter } from './validate.mjs';
 import { createAi } from './ai/index.mjs';
-import { clientAddress } from './ai/limits.mjs';
+import { clientAddress, Limits } from './ai/limits.mjs';
 import { catalogVersion } from './ai/shapes.mjs';
 import { setMockScript, mockLog } from './ai/mock.mjs';
 
@@ -111,7 +111,7 @@ async function identify(req, url) {
     return await albIdentity(req).catch(() => null); // null = reject
   }
   // PoC fallback: self-declared name (no authentication)
-  const name = (url.searchParams.get('name') || 'guest').slice(0, 40);
+  const name = (url.searchParams.get('name') || '').replace(/\p{C}/gu, '').slice(0, 40) || 'guest'; // (no line breaks in the log)
   return { name };
 }
 
@@ -216,7 +216,7 @@ const OVERRIDES = {
 
 const server = http.createServer(async (req, res) => {
   try { await route(req, res); } catch (e) {
-    log('request failed', req.url, e.message);
+    log('request failed', req.url.split('?')[0], e.message); // without the link key
     if (!res.headersSent) res.writeHead(500);
     res.end();
   }
@@ -278,7 +278,28 @@ function readJson(req, limit) {
       try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { resolve(null); }
     });
     req.on('error', () => resolve(null));
+    req.on('close', () => resolve(null));
   });
+}
+
+// Requests with files (up to 32 MB each) that are being received and read: so
+// many per person and in all, or a few clients could fill the memory.
+const UPLOADS = { person: 6, all: 24 };
+const uploads = new Map(); // who -> count
+let uploadsAll = 0;
+function uploadSlot(who) {
+  const n = uploads.get(who) || 0;
+  if (n >= UPLOADS.person || uploadsAll >= UPLOADS.all) return null;
+  uploads.set(who, n + 1);
+  uploadsAll++;
+  let open = true;
+  return () => {
+    if (!open) return;
+    open = false;
+    uploadsAll--;
+    const left = uploads.get(who) - 1;
+    if (left) uploads.set(who, left); else uploads.delete(who);
+  };
 }
 
 async function api(req, res, p, url) {
@@ -295,18 +316,27 @@ async function api(req, res, p, url) {
     if (!role) return json(res, 403, { error: 'forbidden' });
     // anyone in the room may read the chat
     if (mai[2] === 'chat' && req.method === 'GET') return json(res, 200, { entries: await ai.chat(mai[1]), session: await ai.session(mai[1]),
-      instructions: await ai.instructions(mai[1]) });
+      instructions: await ai.instructions(mai[1]), adminInstructions: ai.adminInstructions });
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' });
     if (!sameOrigin(req)) return json(res, 403, { error: 'forbidden' });
     // viewers (view links) cannot use the AI
     if (role !== 'edit' || url.searchParams.get('view') === '1') return json(res, 403, { error: 'read only' });
     // a request may carry attached files (20 MB, base64) next to the diagram
-    const body = await readJson(req, mai[2] && mai[2] !== 'official' && mai[2] !== 'estimate' ? 256 * 1024 : 32 * 1024 * 1024);
-    if (!body) return json(res, 413, { error: 'body too large or not JSON' });
     const user = { ...id, ip: clientAddress(req, TRUST_PROXY) };
-    if (!mai[2]) return ai.run(req, res, { room: mai[1], user, body });
-    if (mai[2] === 'official') return ai.officialRun(req, res, { room: mai[1], user, body });
-    if (mai[2] === 'estimate') return ai.estimate(req, res, { room: mai[1], user: id, body });
+    if (!mai[2] || mai[2] === 'official' || mai[2] === 'estimate') {
+      const filesRead = uploadSlot(Limits.key(user));
+      if (!filesRead) return json(res, 429, { error: 'files_busy' });
+      try {
+        const body = await readJson(req, 32 * 1024 * 1024);
+        if (!body) return json(res, 413, { error: 'body too large or not JSON' });
+        if (!mai[2]) return await ai.run(req, res, { room: mai[1], user, body, filesRead });
+        if (mai[2] === 'estimate') return await ai.estimate(req, res, { room: mai[1], body });
+        filesRead();
+        return await ai.officialRun(req, res, { room: mai[1], user, body });
+      } finally { filesRead(); }
+    }
+    const body = await readJson(req, 256 * 1024);
+    if (!body) return json(res, 413, { error: 'body too large or not JSON' });
     if (mai[2] === 'session') return ai.sessionAction(req, res, { room: mai[1], user: id, body });
     if (mai[2] === 'instructions') return ai.setInstructions(req, res, { room: mai[1], user: id, body });
     return ai.report(req, res, { room: mai[1], runId: mai[2], user: id, body });
@@ -440,7 +470,7 @@ async function onConnection(ws, roomId, id, url, role) {
       return;
     }
     switch (msg.t) {
-      case 'op': room.op(sid, msg); break;
+      case 'op': room.op(sid, msg, data.length); break;
       case 'snapshot': room.snapshotFrom(sid, msg); break;
       case 'check': room.check(sid, msg); break;
       case 'cursor':

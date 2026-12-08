@@ -10,7 +10,7 @@ services:
       # draw.io version: the file DRAWIO_VERSION
     image: drawio-collab:test
     ports:
-      - "8090:8090"
+      - "127.0.0.1:8090:8090"
     environment:
       PORT: "8090"
       COLLAB_TEST_HOOKS: "1"
@@ -34,7 +34,7 @@ services:
       open:
         condition: service_healthy
     ports:
-      - "8092:8092"
+      - "127.0.0.1:8092:8092"
     environment:
       PORT: "8092"
       COLLAB_TEST_HOOKS: "1"
