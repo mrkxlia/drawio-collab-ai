@@ -8,13 +8,27 @@ const MAX_SEL = 1000;
 const isStr = (v, max) => typeof v === 'string' && v.length <= max;
 const isNum = v => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) < 1e8;
 const isPlainObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+// JSON.parse accepts any nesting, JSON.stringify (relaying) throws on very deep
+// nesting. draw.io's diffs are a few levels deep.
+const MAX_DEPTH = 32;
+function shallow(v) {
+  const stack = [[v, 0]];
+  while (stack.length) {
+    const [x, d] = stack.pop();
+    if (x === null || typeof x !== 'object') continue;
+    if (d >= MAX_DEPTH) return false;
+    for (const k in x) stack.push([x[k], d + 1]);
+  }
+  return true;
+}
 
 export function validateMessage(m) {
   if (!isPlainObject(m) || typeof m.t !== 'string') return false;
   switch (m.t) {
     case 'op':
       // sb: base styles of the cells whose style the op changes (style merge)
-      return isStr(m.id, 100) && isPlainObject(m.diff) && (m.sb === undefined || isPlainObject(m.sb));
+      return isStr(m.id, 100) && isPlainObject(m.diff) && (m.sb === undefined || isPlainObject(m.sb)) &&
+        shallow(m.diff) && (m.sb === undefined || shallow(m.sb));
     case 'snapshot':
       return Number.isInteger(m.seq) && typeof m.xml === 'string' &&
         (m.label === undefined || isStr(m.label, 60));

@@ -27,6 +27,10 @@
 | `ROOM_SECRET` | 自動生成 | `link` モードのリンクの署名鍵。未設定なら `DATA_DIR/.room-secret` に生成。変えると配ったリンクがすべて無効になる |
 | `ALLOWED_ORIGINS` / `CSP_IMG_SRC` | ― | WebSocket を許可するオリジン／CSP で許可する画像の取得先 |
 | `MAX_CLIENTS_PER_ROOM` / `RATE_LIMIT_PER_SEC` / `RATE_LIMIT_BURST` | 50 / 100 / 500 | 部屋の人数上限と流量制限 |
+| `CONNECT_BURST` | 60 | 1 つのアドレスから続けて開ける接続の数。その後は 1 秒に 1 つ。リバースプロキシの後ろでは `TRUST_PROXY` を設定する（しないと全員がプロキシのアドレスで数えられ、再起動後の一斉の再接続が待たされる） |
+| `MAX_UNSAVED_MB` | 512 | 全部屋の、まだスナップショットになっていない編集の合計の上限（1 部屋は 100 MB まで）。超えた接続は切る |
+| `MAX_QUEUED_MB` | 512 | 全接続の送信待ちの合計がこれを超えている間は、1 MB を超える入室を断る（1 接続の送信待ちが 32 MB を超えたら、その接続を切る） |
+| `SANDBOX_MEMORY_MB` | 1024 | 資料を解析する子プロセスの常駐メモリの上限（ADR 0021） |
 | `TRUST_PROXY` | 0（ALB の認証を使うときは 1） | 前段のプロキシの段数。Caddy や nginx の後ろなら `1`。AI の上限で人を見分けるために `X-Forwarded-For` を使う。プロキシなしで設定すると、アドレスを偽れる |
 | `TRUST_ALB_HEADERS` / `AWS_REGION` / `ALB_ARN` | ― | ALB+Cognito の認証結果を使う（[DEPLOY.md](DEPLOY.md)） |
 

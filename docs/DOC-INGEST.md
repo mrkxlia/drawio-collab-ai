@@ -95,7 +95,7 @@ AI_PROVIDER=foundry-gpt  AI_FOUNDRY_RESOURCE=…  AI_API_KEY=…  AI_MODEL=<デ�
 - PDF.js は `isEvalSupported: false`（フォントのコードを eval で実行しない。CVE-2024-4367 の対策）、フォントは PDF の中のものだけ使う
 - 読むのは 300 ページまで、描くのは 1 依頼 12 ページまで、1 ページは長辺 1280px
 - PDF.js と描画のライブラリ（@napi-rs/canvas）は任意の依存。ないときは、Claude には PDF をそのまま渡し、ほかのモデルでは PDF を断る
-- 残る点：PDF の解析はサーバーの処理の中で行う（51 ページで約 1.5 秒）。重い PDF が多いなら worker_threads に分ける
+- PDF の解析は使い捨ての子プロセスで行う（時間・メモリの上限あり、[ADR 0021](adr/0021-document-reading.md)）
 
 ## 出典
 

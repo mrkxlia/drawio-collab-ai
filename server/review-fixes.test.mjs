@@ -182,3 +182,91 @@ test('history: a room has at most 500 named versions; automatic ones go on', asy
   await h.save('r', 1, 'x');
   assert.equal(names.length, 501);
 });
+
+// ---------- Claude Security scan, 2026-12-10 (F1-F8) ----------
+import { validateMessage } from './validate.mjs';
+import { totals } from './rooms.mjs';
+import { AttachmentError, readAttachments as readDirect } from './ai/attachments.mjs';
+
+test('F1: a deeply nested op is refused before it reaches the room', () => {
+  let deep = [];
+  for (let i = 0; i < 100_000; i++) deep = [deep];
+  const text = JSON.stringify({ t: 'op', id: 'a', diff: { a: [] } }).replace('[]', '['.repeat(100_000) + ']'.repeat(100_000));
+  const msg = JSON.parse(text); // JSON.parse accepts it, JSON.stringify would throw
+  assert.equal(validateMessage(msg), false);
+  assert.equal(validateMessage({ t: 'op', id: 'a', diff: { u: { c1: { style: 'x', geometry: { x: 1 } } } } }), true);
+  assert.equal(validateMessage({ t: 'op', id: 'a', diff: {}, sb: JSON.parse('{"a":' + '['.repeat(50) + ']'.repeat(50) + '}') }), false);
+});
+
+test('F2: a client that does not read is cut off instead of queuing without limit', () => {
+  const { room } = roomWith(['ed', false]);
+  let ended = false, sent = 0;
+  room.join('slow', { readyState: 1, bufferedAmount: 40 * 1024 * 1024, send: () => sent++, terminate: () => { ended = true; }, close() {} }, 'slow', null, true);
+  room.relay('ed', { t: 'sel', page: 'p', ids: [] });
+  assert.equal(ended, true);
+  assert.equal(sent, 0);
+});
+
+test('F7: ops are kept as text and joined as text; a large welcome is refused while all queues are full', () => {
+  const { room } = roomWith(['ed', false]);
+  room.op('ed', { id: 'o1', diff: { big: 'x'.repeat(2 * 1024 * 1024) } });
+  assert.equal(typeof room.ops[0].raw, 'string');
+  assert.equal(room.ops[0].diff, undefined);
+  let got = null;
+  room.join('b', { readyState: 1, send: m => { got = JSON.parse(m); }, close() {} }, 'b', null, false);
+  assert.equal(got.ops[0].diff.big.length, 2 * 1024 * 1024);
+  const queued = totals.queued;
+  try {
+    totals.queued = () => 600 * 1024 * 1024;
+    let closed = null;
+    assert.equal(room.join('c', { readyState: 1, send() {}, close: code => { closed = code; } }, 'c', null, false), false);
+    assert.equal(closed, 1013);
+    assert.equal(room.clients.has('c'), false);
+  } finally { totals.queued = queued; }
+  room.dispose();
+});
+
+test('F8: unsaved edits of all rooms together are limited', () => {
+  const { room, got } = roomWith(['ed', false]);
+  const before = totals.waiting;
+  room.op('ed', { id: 'o1', diff: { a: 1 } });
+  assert.ok(totals.waiting > before);
+  const saved = totals.waiting;
+  try {
+    totals.waiting = 512 * 1024 * 1024;
+    room.op('ed', { id: 'o2', diff: { a: 2 } });
+    assert.ok(got.ed.includes('close 1008'));
+  } finally { totals.waiting = saved; }
+  room.dispose();
+  assert.equal(totals.waiting, before);
+});
+
+test('F3: a zip entry that copies more than it declares, or many entries on the same data, are refused', () => {
+  const zip = Buffer.from(zipSync({ '[Content_Types].xml': strToU8('<Types/>'), 'word/document.xml': [strToU8('<w:t>a</w:t>'.repeat(1000)), { level: 0 }] }));
+  // set the central directory's uncompressed size of the stored entry to 0
+  for (let i = zip.indexOf(Buffer.from([0x50, 0x4b, 1, 2])); i >= 0; i = zip.indexOf(Buffer.from([0x50, 0x4b, 1, 2]), i + 4)) {
+    if (zip.toString('latin1', i + 46, i + 46 + zip.readUInt16LE(i + 28)) === 'word/document.xml') zip.writeUInt32LE(0, i + 24);
+  }
+  assert.throws(() => readDirect([{ name: 'x.docx', data: zip.toString('base64') }], { office: true }), e => e instanceof AttachmentError && e.code === 'broken_file');
+  const many = {};
+  for (let i = 0; i < 3001; i++) many['word/media/a' + i + '.png'] = [new Uint8Array(1), { level: 0 }];
+  many['word/document.xml'] = strToU8('<w:t>a</w:t>');
+  assert.throws(() => readDirect([{ name: 'm.docx', data: Buffer.from(zipSync(many)).toString('base64') }], { office: true }), e => e.code === 'broken_file');
+});
+
+test('F4: the layout check stays fast on a very deep nesting', () => {
+  const lines = ['<v id="c0" style="container=1;" label="" x="0" y="0" w="0" h="0"/>'];
+  for (let i = 1; i < 10_000; i++) lines.push(`<v id="c${i}" parent="c${i - 1}" style="container=1;" label="" x="0" y="0" w="0" h="0"/>`);
+  const ops = Array.from({ length: 60 }, (_, i) => ({ op: 'add', id: 'n' + i, parent: 'c9999', x: i * 100, y: 0, w: 10, h: 10, style: 'rounded=1;', label: 'n' }));
+  const t = Date.now();
+  layoutIssues(lines.join('\n'), ops);
+  assert.ok(Date.now() - t < 1000, `took ${Date.now() - t} ms`);
+});
+
+test('F5/F6: a file that needs too much memory ends its own process, not the server', async () => {
+  const bomb = pdfWith(Buffer.alloc(400 * 1024 * 1024, 32)); // inflates to 400 MB
+  const t = Date.now();
+  await assert.rejects(sandbox.runJob('pdfText', [bomb], { ms: 60_000, memoryMb: 250 }), e => e.code === 'too_complex');
+  assert.ok(Date.now() - t < 30_000, `took ${Date.now() - t} ms`); // memory, not the 60 s time limit
+  assert.equal((await sandbox.pdfText(pdfWith('BT ET'))).total, 1); // the next job runs
+});

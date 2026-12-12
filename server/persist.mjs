@@ -4,6 +4,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { assertRoomId, LocalBlobs } from './storage.mjs';
+import { storedOp } from './rooms.mjs';
 
 // ---------- op log ----------
 // Every sequenced op is appended to data/oplog/<room>.jsonl right when it is
@@ -12,7 +13,8 @@ import { assertRoomId, LocalBlobs } from './storage.mjs';
 // line records the seq of the snapshot the log continues from. When a newer
 // snapshot is saved, the log is compacted to the ops after it.
 //   {"snapshotSeq":120}
-//   {"seq":121,"id":"ab12:7","diff":{...},"from":"x1y2"}
+//   {"t":"op","seq":121,"id":"ab12:7","diff":{...},"from":"x1y2"}  (the text sent to clients;
+//   older logs have lines without "t")
 export class OpLog {
   constructor(dir) {
     this.dir = path.join(dir, 'oplog');
@@ -43,7 +45,7 @@ export class OpLog {
       let rec;
       try { rec = JSON.parse(line); } catch { break; } // torn last line after a crash
       if (Number.isInteger(rec.snapshotSeq)) snapshotSeq = rec.snapshotSeq;
-      else if (Number.isInteger(rec.seq) && rec.seq > (ops.length ? ops[ops.length - 1].seq : snapshotSeq)) ops.push(rec);
+      else if (Number.isInteger(rec.seq) && rec.seq > (ops.length ? ops[ops.length - 1].seq : snapshotSeq)) ops.push(storedOp(rec, line));
     }
     return { snapshotSeq, ops };
   }
@@ -56,7 +58,7 @@ export class OpLog {
       } catch {
         await fs.writeFile(this.file(id), JSON.stringify({ snapshotSeq: 0 }) + '\n');
       }
-      await fs.appendFile(this.file(id), JSON.stringify(op) + '\n');
+      await fs.appendFile(this.file(id), op.raw + '\n');
     });
   }
 
@@ -65,7 +67,7 @@ export class OpLog {
     return this.queue(id, async () => {
       await fs.mkdir(this.dir, { recursive: true });
       const lines = [JSON.stringify({ snapshotSeq })]
-        .concat(laterOps.filter(o => o.seq > snapshotSeq).map(o => JSON.stringify(o)));
+        .concat(laterOps.filter(o => o.seq > snapshotSeq).map(o => o.raw));
       const tmp = this.file(id) + '.tmp';
       await fs.writeFile(tmp, lines.join('\n') + '\n');
       await fs.rename(tmp, this.file(id));

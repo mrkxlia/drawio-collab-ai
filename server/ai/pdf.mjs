@@ -50,6 +50,9 @@ async function open(bytes) {
     standardFontDataUrl: path.join(l.dir, 'standard_fonts') + path.sep,
     isEvalSupported: false,      // no font code compiled with eval (CVE-2024-4367)
     disableFontFace: true, useSystemFonts: false, verbosity: 0,
+    // a tiny PDF can hold a huge image: larger ones are not drawn (pixels),
+    // and no canvas is made larger than this (bytes)
+    maxImageSize: 16_000_000, canvasMaxAreaInBytes: 64 * 1024 * 1024,
   });
   const doc = await task.promise;
   doc.close = () => task.destroy(); // releases the document and its worker

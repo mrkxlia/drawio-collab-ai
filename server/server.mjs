@@ -7,7 +7,7 @@ import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { Room } from './rooms.mjs';
+import { Room, totals } from './rooms.mjs';
 import { createStorage, assertRoomId } from './storage.mjs';
 import { OpLog, History } from './persist.mjs';
 import { createAccess } from './access.mjs';
@@ -65,6 +65,17 @@ if (ai.enabled && DRAWIO_VERSION && catalogVersion() && catalogVersion().replace
 }
 let refuseUntil = 0; // test hook: simulate an outage
 let denyUntil = 0;   // test hook: simulate an expired login session
+
+// a dropped room's unsaved edits leave the process-wide total
+function dropRoom(id, room) {
+  if (rooms.get(id) !== room) return;
+  room.dispose();
+  rooms.delete(id);
+}
+function dropAllRooms() {
+  for (const r of rooms.values()) r.dispose();
+  rooms.clear();
+}
 
 function getRoom(id) {
   let r = rooms.get(id);
@@ -365,6 +376,27 @@ async function api(req, res, p, url) {
 
 // ---------- WebSocket ----------
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MSG });
+// what is queued on all sockets (clients that do not read keep it in memory)
+totals.queued = () => { let n = 0; for (const ws of wss.clients) n += ws.bufferedAmount; return n; };
+
+// New connections per address (a join can send a large diagram): a burst for
+// tabs and reconnects, then one per second.
+const CONNECT_BURST = Number(process.env.CONNECT_BURST || 60);
+const connects = new Map(); // address -> { tokens, last }
+function connectAllowed(addr) {
+  const now = Date.now();
+  const b = connects.get(addr) || { tokens: CONNECT_BURST, last: now };
+  b.tokens = Math.min(CONNECT_BURST, b.tokens + (now - b.last) / 1000);
+  b.last = now;
+  if (b.tokens < 1) { connects.set(addr, b); return false; }
+  b.tokens -= 1;
+  connects.set(addr, b);
+  return true;
+}
+setInterval(() => { // forget addresses whose bucket is full again
+  const now = Date.now();
+  for (const [a, b] of connects) if (b.tokens + (now - b.last) / 1000 >= CONNECT_BURST) connects.delete(a);
+}, 60_000).unref();
 
 function reject(socket, status, text) {
   socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
@@ -389,6 +421,7 @@ async function upgrade(req, socket, head) {
     log('reject /rt origin=' + (req.headers.origin || '-'));
     return reject(socket, 403, 'Forbidden');
   }
+  if (!connectAllowed(clientAddress(req, TRUST_PROXY))) return reject(socket, 429, 'Too Many Requests');
   let roomId;
   try { roomId = assertRoomId(url.searchParams.get('room') || ''); } catch { return reject(socket, 400, 'Bad Request'); }
   const id = await identify(req, url);
@@ -427,7 +460,7 @@ async function onConnection(ws, roomId, id, url, role) {
   } catch {
     // Storage could not be read: refuse (the client retries) and forget the
     // room so that the next connection loads it again.
-    if (rooms.get(roomId) === room) rooms.delete(roomId);
+    dropRoom(roomId, room);
     ws.close(1013, 'room unavailable');
     return;
   }
@@ -441,12 +474,17 @@ async function onConnection(ws, roomId, id, url, role) {
   // Read-only connection: the server ignores its edits. With ACCESS_MODE=link
   // the role comes from the key, otherwise from "view=1" (not enforced then).
   const viewer = role === 'view';
-  room.join(sid, ws, id.name, since, viewer);
+  if (room.join(sid, ws, id.name, since, viewer) === false) { // server busy
+    if (room.clients.size === 0) setTimeout(() => { if (room.clients.size === 0) dropRoom(roomId, room); }, 60_000).unref();
+    return;
+  }
   log('join', roomId, sid, id.name, 'clients=' + room.clients.size);
 
   const limiter = new RateLimiter();
   ws.isAlive = true;
-  ws.on('pong', () => { ws.isAlive = true; });
+  // only the answer to the last ping counts (a client cannot keep itself
+  // alive with pongs while it reads nothing)
+  ws.on('pong', data => { if (ws.pingToken && data.equals(ws.pingToken)) ws.isAlive = true; });
   handle = data => {
     if (!limiter.take()) {
       log('rate limit', roomId, sid);
@@ -459,6 +497,15 @@ async function onConnection(ws, roomId, id, url, role) {
       room.invalid = (room.invalid || 0) + 1;
       return;
     }
+    try {
+      dispatch(msg, data);
+    } catch (e) {
+      // one connection's message must never end the process that serves every room
+      log('message failed', roomId, sid, e.message);
+      ws.close(1011, 'server error');
+    }
+  };
+  const dispatch = (msg, data) => {
     switch (msg.t) {
       case 'op': room.op(sid, msg, data.length); break;
       case 'snapshot': room.snapshotFrom(sid, msg); break;
@@ -484,7 +531,7 @@ async function onConnection(ws, roomId, id, url, role) {
       // keep the room (and its op tail) for a while for reconnects
       // (only this Room object: after a reset the map may hold a newer one)
       setTimeout(() => {
-        if (rooms.get(roomId) === room && room.clients.size === 0) rooms.delete(roomId);
+        if (room.clients.size === 0) dropRoom(roomId, room);
       }, 10 * 60 * 1000).unref();
     }
   });
@@ -496,7 +543,8 @@ setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws.isAlive) { ws.terminate(); continue; }
     ws.isAlive = false;
-    ws.ping();
+    ws.pingToken = crypto.randomBytes(8);
+    ws.ping(ws.pingToken);
   }
 }, 15000).unref();
 
@@ -535,13 +583,13 @@ async function testHook(p, url, res, req) {
     // crash: drop all rooms without saving (the op log is kept)
     for (const r of rooms.values()) { r.dead = true; clearTimeout(r.saveTimer); r.saveTimer = null;
       for (const c of r.clients.values()) c.ws.terminate(); r.clients.clear(); }
-    rooms.clear();
+    dropAllRooms();
   } else if (p === '/__test/flush') {
     return Promise.all([...rooms.values()].map(r => r.flush())).then(() => { res.writeHead(200); res.end('ok'); });
   } else if (p === '/__test/reset') {
     // forget in-memory rooms (simulates a server restart; storage is kept)
     for (const r of rooms.values()) for (const c of r.clients.values()) c.ws.terminate();
-    rooms.clear();
+    dropAllRooms();
   }
   res.writeHead(200); res.end('ok');
 }

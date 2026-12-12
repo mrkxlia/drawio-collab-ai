@@ -16,6 +16,13 @@ const TAIL_BYTES = 16 * 1024 * 1024; // ... and at most this much of them
 // Edits waiting for a snapshot. Clients send one every few edits; a connection
 // that only piles up edits is closed before it fills the memory and the disk.
 const MAX_WAITING_BYTES = 100 * 1024 * 1024;
+// ... and all rooms of the process together (ops are kept as the text that was
+// received, so this is close to the memory they use)
+const MAX_ALL_WAITING = Number(process.env.MAX_UNSAVED_MB || 512) * 1024 * 1024;
+// A client that does not read its socket: data queued for it beyond this ends
+// the connection, and a welcome is refused while all queues together are full.
+const MAX_BUFFERED = 32 * 1024 * 1024;
+const MAX_QUEUED_ALL = Number(process.env.MAX_QUEUED_MB || 512) * 1024 * 1024;
 const RECENT_IDS = 2000;      // op ids remembered for de-duplication
 const CURSOR_BATCH_MS = 50;   // cursor positions are sent in batches
 const COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4',
@@ -24,6 +31,17 @@ const COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4',
 export const EMPTY_XML =
   '<mxfile><diagram id="page-1" name="Page-1"><mxGraphModel><root>' +
   '<mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel></diagram></mxfile>';
+
+// bytes of unsaved edits of all rooms, and of what is queued on all sockets
+export const totals = { waiting: 0, queued: () => 0 };
+
+// An op as kept in memory and in the op log: the JSON text sent to clients
+// (parsed objects take many times the memory of their text).
+export function storedOp(o, text) {
+  const raw = o.t === 'op' && typeof text === 'string' ? text
+    : JSON.stringify({ t: 'op', seq: o.seq, id: o.id, diff: o.diff, from: o.from, ...(o.sb ? { sb: o.sb } : {}) });
+  return { seq: o.seq, id: o.id, from: o.from, raw };
+}
 
 export class Room {
   constructor(id, { storage, oplog = null, history = null, access = null, log = () => {} }) {
@@ -36,7 +54,7 @@ export class Room {
     this.clients = new Map();   // sid -> { ws, name, color, viewer }
     this.seq = 0;
     this.snapshot = { xml: EMPTY_XML, seq: 0 };
-    this.ops = [];              // { seq, id, diff, sb, from }
+    this.ops = [];              // { seq, id, from, raw } (storedOp)
     this.sizes = new Map();     // seq -> bytes of the op
     this.opBytes = 0;           // all of this.ops
     this.recentIds = new Map(); // op id -> seq
@@ -68,7 +86,7 @@ export class Room {
         this.snapshot.seq = saved.snapshotSeq;
         this.ops = saved.ops;
         this.seq = saved.ops.length ? saved.ops[saved.ops.length - 1].seq : saved.snapshotSeq;
-        for (const o of saved.ops) { this.recentIds.set(o.id, o.seq); this.count(o.seq, JSON.stringify(o).length); }
+        for (const o of saved.ops) { this.recentIds.set(o.id, o.seq); this.count(o.seq, o.raw.length); }
         if (saved.ops.length) this.log('recovered', this.id, saved.ops.length + ' ops after seq ' + saved.snapshotSeq);
       }
     } catch (e) {
@@ -77,14 +95,20 @@ export class Room {
   }
 
   send(ws, msg) {
-    if (ws.readyState === 1) ws.send(JSON.stringify(msg));
+    sendText(ws, JSON.stringify(msg));
   }
 
   broadcast(msg, exceptSid) {
-    const data = JSON.stringify(msg);
+    const data = typeof msg === 'string' ? msg : JSON.stringify(msg);
     for (const [sid, c] of this.clients) {
-      if (sid !== exceptSid && c.ws.readyState === 1) c.ws.send(data);
+      if (sid !== exceptSid) sendText(c.ws, data);
     }
+  }
+
+  // the room's edits leave the totals (the room is dropped)
+  dispose() {
+    totals.waiting -= this.opBytes;
+    this.opBytes = 0;
   }
 
   peers() {
@@ -100,15 +124,27 @@ export class Room {
 
     // Catch-up path: the client only missed a few ops.
     const first = this.ops.length ? this.ops[0].seq : this.seq + 1;
-    let welcome;
+    let head, after;
     if (Number.isInteger(since) && since >= first - 1 && since <= this.seq) {
-      welcome = { ...common, mode: 'catchup', ops: this.ops.filter(o => o.seq > since).map(wire) };
+      head = JSON.stringify({ ...common, mode: 'catchup' });
+      after = since;
     } else {
-      welcome = { ...common, mode: 'full', snapshot: this.snapshot,
-        ops: this.ops.filter(o => o.seq > this.snapshot.seq).map(wire) };
+      // the snapshot (up to 8 MB) is escaped once, not for every join
+      if (this.snapshotJson?.of !== this.snapshot) this.snapshotJson = { of: this.snapshot, text: JSON.stringify(this.snapshot) };
+      head = JSON.stringify({ ...common, mode: 'full' }).slice(0, -1) + ',"snapshot":' + this.snapshotJson.text + '}';
+      after = this.snapshot.seq;
     }
-    this.send(ws, welcome);
+    // the stored ops are already JSON: joined as text, not serialized again
+    const welcome = head.slice(0, -1) + ',"ops":[' + this.ops.filter(o => o.seq > after).map(o => o.raw).join(',') + ']}';
+    if (welcome.length > 1024 * 1024 && totals.queued() + welcome.length > MAX_QUEUED_ALL) {
+      this.clients.delete(sid);
+      this.log('busy: welcome refused', this.id, sid);
+      ws.close(1013, 'server busy');
+      return false;
+    }
+    sendText(ws, welcome);
     this.broadcast({ t: 'peers', peers: this.peers() }, sid);
+    return true;
   }
 
   leave(sid) {
@@ -121,6 +157,7 @@ export class Room {
   count(seq, bytes) {
     this.sizes.set(seq, bytes);
     this.opBytes += bytes;
+    totals.waiting += bytes;
   }
 
   op(sid, msg, bytes = JSON.stringify(msg).length) {
@@ -132,14 +169,15 @@ export class Room {
       this.send(c.ws, { t: 'ack', id: msg.id, seq: this.recentIds.get(msg.id) });
       return;
     }
-    if (this.opBytes + bytes > MAX_WAITING_BYTES) {
+    if (this.opBytes + bytes > MAX_WAITING_BYTES || totals.waiting + bytes > MAX_ALL_WAITING) {
       this.log('too many unsaved edits', this.id, sid);
       c.ws.close(1008, 'too many unsaved edits');
       return;
     }
-    const seq = ++this.seq;
-    const op = { seq, id: msg.id, diff: msg.diff, from: sid };
-    if (msg.sb) op.sb = msg.sb;
+    // serialized before it is stored: an op that cannot be sent never enters the room
+    const seq = this.seq + 1;
+    const op = storedOp({ seq, id: msg.id, diff: msg.diff, from: sid, ...(msg.sb ? { sb: msg.sb } : {}) });
+    this.seq = seq;
     this.ops.push(op);
     this.count(seq, bytes);
     this.recentIds.set(msg.id, seq);
@@ -151,7 +189,7 @@ export class Room {
     if (this.oplog) this.oplog.append(this.id, op).catch(e => this.log('op log append failed', this.id, e.message));
     this.trim();
     this.send(c.ws, { t: 'ack', id: msg.id, seq });
-    this.broadcast(wire(op), sid);
+    this.broadcast(op.raw, sid);
   }
 
   snapshotFrom(sid, msg) {
@@ -228,7 +266,9 @@ export class Room {
     let i = 0;
     while (i < this.ops.length && this.ops[i].seq <= this.snapshot.seq &&
         (this.ops[i].seq <= this.seq - OP_TAIL || this.opBytes > TAIL_BYTES)) {
-      this.opBytes -= this.sizes.get(this.ops[i].seq) || 0;
+      const n = this.sizes.get(this.ops[i].seq) || 0;
+      this.opBytes -= n;
+      totals.waiting -= n;
       this.sizes.delete(this.ops[i].seq);
       i++;
     }
@@ -305,9 +345,9 @@ export class Room {
   }
 }
 
-// An op as sent to clients.
-function wire(o) {
-  const m = { t: 'op', seq: o.seq, id: o.id, diff: o.diff, from: o.from };
-  if (o.sb) m.sb = o.sb;
-  return m;
+// A client that stopped reading is cut off instead of growing the server's memory.
+function sendText(ws, data) {
+  if (ws.readyState !== 1) return;
+  if (ws.bufferedAmount > MAX_BUFFERED) { ws.terminate(); return; }
+  ws.send(data);
 }

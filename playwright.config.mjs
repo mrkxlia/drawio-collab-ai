@@ -27,7 +27,7 @@ export default defineConfig({
     command: 'node server/server.mjs',
     url: `http://localhost:${PORT}/healthz`,
     reuseExistingServer: false,
-    env: { PORT: String(PORT), COLLAB_TEST_HOOKS: '1', DATA_DIR: 'test-data', MAX_CLIENTS_PER_ROOM: '20',
+    env: { PORT: String(PORT), COLLAB_TEST_HOOKS: '1', CONNECT_BURST: '100000', DATA_DIR: 'test-data', MAX_CLIENTS_PER_ROOM: '20',
       HISTORY_INTERVAL_SEC: '1',
       // scripted model (server/ai/mock.mjs); the key must never reach a browser (12-ai)
       AI_PROVIDER: 'mock', ANTHROPIC_API_KEY: 'sk-ant-test-SECRET-never-sent', AI_PRICE: '3,15,3.75,0.3', AI_JPY_PER_USD: '150' },
@@ -36,7 +36,7 @@ export default defineConfig({
     command: 'node server/server.mjs',
     url: `http://localhost:${PORT + 2}/healthz`,
     reuseExistingServer: false,
-    env: { PORT: String(PORT + 2), COLLAB_TEST_HOOKS: '1', DATA_DIR: 'test-data-link',
+    env: { PORT: String(PORT + 2), COLLAB_TEST_HOOKS: '1', CONNECT_BURST: '100000', DATA_DIR: 'test-data-link',
       ACCESS_MODE: 'link', ROOM_SECRET: 'test-secret', AI_PROVIDER: 'mock' },
   }],
 });

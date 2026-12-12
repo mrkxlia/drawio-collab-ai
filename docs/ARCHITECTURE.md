@@ -69,7 +69,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 | `server/ai/limits.mjs` | AI の 1 日の利用上限（全体と 1 人ごと） |
 | `server/ai/pricing.mjs` / `converse.mjs` | 料金の見積もり（Claude の単価の表と `AI_PRICE`）／Bedrock の Converse API（Claude 以外のモデル） |
 | `server/ai/attachments.mjs` | 添付した資料を AI に渡す形にする（画像・PDF はそのまま、Word / PowerPoint / Excel は文字と図形の位置に、テキストはそのまま。種類はファイルの中身で判定） |
-| `server/ai/sandbox.mjs` | 添付の解析を別スレッドで行う（時間・メモリ・同時件数の上限） |
+| `server/ai/sandbox.mjs` | 添付の解析を使い捨ての子プロセスで行う（時間・常駐メモリ・同時件数の上限） |
 
 ### ブラウザ
 

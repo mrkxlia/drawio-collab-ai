@@ -19,6 +19,7 @@ export const LIMITS = {
   totalTextChars: 200_000,
   officeImages: 8,                   // pictures taken from one Office file
   unzipBytes: 150 * 1024 * 1024,     // declared size of the parts read from a zip
+  zipEntries: 3000,                  // parts read from a zip (slides, sheets, pictures)
   sheetRows: 2000,
   sheetCols: 60,
 };
@@ -133,11 +134,18 @@ function readOffice(buf, name, { images: withImages = true } = {}) {
   let entries;
   const wanted = p => /^(word\/document\.xml|ppt\/presentation\.xml|ppt\/_rels\/presentation\.xml\.rels|ppt\/slides\/slide\d+\.xml|ppt\/slides\/_rels\/slide\d+\.xml\.rels|xl\/workbook\.xml|xl\/_rels\/workbook\.xml\.rels|xl\/sharedStrings\.xml|xl\/worksheets\/sheet\d+\.xml|(word|ppt|xl)\/media\/[^/]+)$/.test(p);
   try {
-    let declared = 0;
+    // Each entry is counted by the larger of its two sizes: for a stored entry
+    // the unzipper copies "size" bytes whatever "originalSize" says, and several
+    // entries may point at the same data, so the count of entries is limited too.
+    let declared = 0, count = 0;
+    const names = new Set();
     entries = unzipSync(new Uint8Array(buf.buffer, buf.byteOffset, buf.length), {
       filter: f => {
         if (!wanted(f.name)) return false;
-        declared += f.originalSize;
+        if (++count > LIMITS.zipEntries || names.has(f.name)) throw new AttachmentError('broken_file', name);
+        names.add(f.name);
+        if (f.compression === 0 && f.size !== f.originalSize) throw new AttachmentError('broken_file', name);
+        declared += Math.max(f.size, f.originalSize);
         if (declared > LIMITS.unzipBytes) throw new AttachmentError('too_large', name);
         return true;
       },

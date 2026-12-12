@@ -98,9 +98,24 @@ function setKey(style, key, value) {
  * Problems of the shapes the proposal adds or moves: a list of English
  * sentences for the model (at most MAX_ISSUES), empty when the layout is fine.
  */
+// The check is skipped on diagrams beyond these sizes (it runs on the server's
+// only thread): nesting deeper than MAX_DEPTH, or more than MAX_PAIRS pairs of
+// shapes to compare.
+const MAX_DEPTH = 40, MAX_PAIRS = 2_000_000;
+
 export function layoutIssues(contextText, ops) {
   const { cells, touched } = applyOps(parseContext(contextText), ops);
   if (!touched.size) return [];
+  // ancestors of each touched shape, found once (and the depth checked)
+  const up = new Map();
+  for (const id of touched) {
+    const set = new Set();
+    for (let p = cells.get(id)?.parent; p && !set.has(p); p = cells.get(p)?.parent) {
+      set.add(p);
+      if (set.size > MAX_DEPTH) return [];
+    }
+    up.set(id, set);
+  }
   const isVertex = id => cells.get(id)?.kind === 'v';
   const children = new Map();
   for (const [id, c] of cells) if (c.parent && isVertex(c.parent) && c.kind === 'v') {
@@ -112,23 +127,28 @@ export function layoutIssues(contextText, ops) {
     return children.has(id) || /(?:^|;)(?:container=1|swimlane|group)(?:;|$)/.test(s) || /(?:^|;)shape=(?:swimlane|table)(?:;|$)/.test(s);
   };
   const abs = new Map();
-  const absOf = id => {
+  const absOf = id => { // position on the page: walks up at most MAX_DEPTH parents (no recursion)
     if (abs.has(id)) return abs.get(id);
     const c = cells.get(id);
     let x = c.x, y = c.y;
-    abs.set(id, { x, y, w: c.w, h: c.h, below: 0 }); // a parent loop ends here (never deeper than the cells)
-    if (c.parent && isVertex(c.parent)) { const p = absOf(c.parent); x += p.x; y += p.y; }
+    const seen = new Set([id]);
+    for (let p = c.parent, n = 0; p && isVertex(p) && !seen.has(p) && n < MAX_DEPTH; p = cells.get(p).parent, n++) {
+      seen.add(p);
+      x += cells.get(p).x; y += cells.get(p).y;
+    }
     const below = styleKey(c.style, 'verticalLabelPosition') === 'bottom' && c.label
       ? c.label.split('\n').length * 16 + 4 : 0;
     const r = { x, y, w: c.w, h: c.h, below };
     abs.set(id, r);
     return r;
   };
-  const ancestor = (a, b) => { // a is an ancestor of b
-    let n = cells.size;
-    for (let p = cells.get(b)?.parent; p && n-- > 0; p = cells.get(p)?.parent) if (p === a) return true;
-    return false;
-  };
+  // descendants of each touched shape, by one walk down the children
+  const down = new Map();
+  for (const id of touched) {
+    const set = new Set(), todo = [id];
+    while (todo.length) for (const k of children.get(todo.pop()) || []) if (!set.has(k)) { set.add(k); todo.push(k); }
+    down.set(id, set);
+  }
   const name = id => {
     const l = (cells.get(id).label || '').replace(/\s+/g, ' ').trim().slice(0, 40).replace(/"/g, "'");
     return l ? `"${l}" (${id})` : id;
@@ -142,6 +162,7 @@ export function layoutIssues(contextText, ops) {
   // free text (a heading, a note on a shape) may sit anywhere
   const isText = id => /(?:^|;)(?:text|edgeLabel)(?:;|$)/.test(cells.get(id).style) || styleKey(cells.get(id).style, 'shape') === 'text';
   const vertices = [...cells.keys()].filter(id => isVertex(id) && !isText(id));
+  if (touched.size * vertices.length > MAX_PAIRS) return [];
   for (const id of touched) {
     if (!isVertex(id) || isText(id)) continue;
     const a = absOf(id), ac = isContainer(id);
@@ -154,7 +175,7 @@ export function layoutIssues(contextText, ops) {
       }
     }
     for (const other of vertices) {
-      if (other === id || ancestor(other, id) || ancestor(id, other)) continue;
+      if (other === id || up.get(id).has(other) || down.get(id).has(other)) continue;
       const key = [id, other].sort().join('|');
       if (seen.has(key)) continue;
       const b = absOf(other), bc = isContainer(other);
