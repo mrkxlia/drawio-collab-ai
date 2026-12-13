@@ -5,15 +5,17 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
+import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { Room, totals } from './rooms.mjs';
+import { Room, totals, evictIdle } from './rooms.mjs';
 import { createStorage, assertRoomId } from './storage.mjs';
 import { OpLog, History } from './persist.mjs';
 import { createAccess } from './access.mjs';
 import { validateMessage, RateLimiter } from './validate.mjs';
 import { createAi } from './ai/index.mjs';
-import { clientAddress, Limits } from './ai/limits.mjs';
+import { clientAddress, addressKey, Limits } from './ai/limits.mjs';
 import { catalogVersion } from './ai/shapes.mjs';
 import { setMockScript, mockLog } from './ai/mock.mjs';
 
@@ -30,6 +32,13 @@ const TRUST_ALB = process.env.TRUST_ALB_HEADERS === '1';
 const TRUST_PROXY = Math.max(0, Math.floor(Number(process.env.TRUST_PROXY || (TRUST_ALB ? 1 : 0))) || 0);
 const MAX_MSG = 8 * 1024 * 1024;
 const MAX_CLIENTS = Number(process.env.MAX_CLIENTS_PER_ROOM || 50);
+// connections to one room from one person (address or login; 0: no limit, as
+// many people behind one NAT address share it), and slots of a room that only
+// editors can take (a view link cannot lock the editors out)
+const MAX_PER_USER = Number(process.env.MAX_CLIENTS_PER_USER || 0);
+const EDITOR_SLOTS = Number(process.env.EDITOR_SLOTS || 10);
+// rooms in memory (rooms nobody is in make way for new ones)
+const MAX_ROOMS = Number(process.env.MAX_ROOMS || 1000);
 // Origins allowed to open the WebSocket. Empty = same host as the request.
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 // Extra image sources allowed by the CSP, e.g. "https://intranet.example.com"
@@ -77,14 +86,26 @@ function dropAllRooms() {
   rooms.clear();
 }
 
+// null: too many rooms in memory and none can be dropped
 function getRoom(id) {
   let r = rooms.get(id);
   if (!r) {
-    r = new Room(id, { storage, oplog, history, access, log, maxMessage: MAX_MSG });
+    if (rooms.size >= MAX_ROOMS && !evictIdle(rooms, { count: rooms.size - MAX_ROOMS + 1 }).dropped) return null;
+    r = new Room(id, { storage, oplog, history, access, log, maxMessage: MAX_MSG,
+      maxClients: MAX_CLIENTS, maxPerUser: MAX_PER_USER, editorSlots: EDITOR_SLOTS });
     rooms.set(id, r);
   }
   return r;
 }
+totals.evict = bytes => evictIdle(rooms, { bytes });
+// a room that nobody joined after all is dropped after a while (not at once:
+// another connection may be loading it)
+const JOIN_DROP_MS = Number(process.env.JOIN_DROP_MS || 60_000);
+function dropLater(id, room) {
+  setTimeout(() => { if (room.clients.size === 0) dropRoom(id, room); }, JOIN_DROP_MS).unref();
+}
+// the client's value for the log: on one line, short
+const forLog = v => JSON.stringify(String(v ?? '').slice(0, 100));
 
 // ---------- identity ----------
 // Behind an AWS ALB with an "authenticate-cognito" (or OIDC) rule, the ALB adds
@@ -186,30 +207,38 @@ async function sendFile(req, res, file, { cache = 'no-cache', headers = {} } = {
       ETag: etag,
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'same-origin',
-      ...(ext === '.html' ? { 'Content-Security-Policy': CSP } : {}),
+      // COOP: a page of another site that opened this one loses its handle
+      // to it (draw.io's embed messages answer whoever opened the window)
+      ...(ext === '.html' ? { 'Content-Security-Policy': CSP, 'Cross-Origin-Opener-Policy': 'same-origin' } : {}),
       ...headers,
     };
     if (req.headers['if-none-match'] === etag) {
       res.writeHead(304, h);
       return res.end();
     }
-    let body;
     if (COMPRESSIBLE.has(ext) && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+      // one compressed copy per file, shared by all responses (requests at
+      // the same time wait for the same compression)
       let c = gzCache.get(file);
       if (!c || c.key !== etag) {
-        c = { key: etag, buf: await gzip(await fs.readFile(file), { level: 6 }) };
+        c = { key: etag, buf: fs.readFile(file).then(b => gzip(b, { level: 6 })) };
         gzCache.set(file, c);
+        c.buf.catch(() => { if (gzCache.get(file) === c) gzCache.delete(file); });
       }
-      body = c.buf;
+      const body = await c.buf;
       h['Content-Encoding'] = 'gzip';
       h.Vary = 'Accept-Encoding';
-    } else {
-      body = await fs.readFile(file);
+      h['Content-Length'] = body.length;
+      res.writeHead(200, h);
+      return res.end(req.method === 'HEAD' ? undefined : body);
     }
-    h['Content-Length'] = body.length;
+    // streamed: a client that does not read holds a small buffer, not the file
+    h['Content-Length'] = st.size;
     res.writeHead(200, h);
-    res.end(req.method === 'HEAD' ? undefined : body);
+    if (req.method === 'HEAD') return res.end();
+    await pipeline(createReadStream(file), res).catch(() => {});
   } catch {
+    if (res.headersSent) return res.destroy();
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('not found');
   }
@@ -267,25 +296,51 @@ function json(res, status, body) {
 // Origin on POST; a missing or foreign Origin is refused.
 const sameOrigin = req => originAllowed(req);
 
-// JSON request body, at most `limit` bytes (null when too large or invalid).
-function readJson(req, limit) {
+// Bytes of request bodies being received, per person and in all: a client
+// that sends slowly holds little, one that sends a lot is limited.
+const RECEIVING = { person: 96 * 1024 * 1024, all: 384 * 1024 * 1024 };
+const receiving = new Map(); // who -> bytes
+let receivingAll = 0;
+const BODY_MS = Number(process.env.BODY_TIMEOUT_MS || 120_000); // the whole body, at most
+
+// JSON request body, at most `limit` bytes (null when too large, too slow,
+// over the receiving budget or invalid). who: the person, for the budget.
+function readJson(req, limit, who = '') {
   return new Promise(resolve => {
-    let size = 0;
+    let size = 0, done = false;
     const chunks = [];
+    const finish = v => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      receivingAll -= size;
+      const left = (receiving.get(who) || 0) - size;
+      if (left > 0) receiving.set(who, left); else receiving.delete(who);
+      resolve(v);
+    };
+    const timer = setTimeout(() => { finish(null); req.destroy(); }, BODY_MS);
     req.on('data', c => {
+      if (done) return;
+      const mine = (receiving.get(who) || 0) + c.length;
+      if (size + c.length > limit || mine > RECEIVING.person || receivingAll + c.length > RECEIVING.all) {
+        finish(null); req.destroy(); return;
+      }
       size += c.length;
-      if (size > limit) { resolve(null); req.destroy(); return; }
+      receivingAll += c.length;
+      receiving.set(who, mine);
       chunks.push(c);
     });
     req.on('end', () => {
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { resolve(null); }
+      let v = null;
+      try { v = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* not JSON */ }
+      finish(v);
     });
-    req.on('error', () => resolve(null));
-    req.on('close', () => resolve(null));
+    req.on('error', () => finish(null));
+    req.on('close', () => finish(null));
   });
 }
 
-// Requests with files (up to 32 MB each) that are being received and read: so
+// Requests with files that are being read (after they were received): so
 // many per person and in all, or a few clients could fill the memory.
 const UPLOADS = { person: 6, all: 24 };
 const uploads = new Map(); // who -> count
@@ -327,17 +382,24 @@ async function api(req, res, p, url) {
     // a request may carry attached files (20 MB, base64) next to the diagram
     const user = { ...id, ip: clientAddress(req, TRUST_PROXY) };
     if (!mai[2] || mai[2] === 'estimate') {
+      // the slot is taken once the body is here: a client that sends slowly
+      // holds no slot (only its share of the receiving budget)
+      const body = await readJson(req, 32 * 1024 * 1024, Limits.key(user));
+      if (!body) return json(res, 413, { error: 'body too large or not JSON' });
       const filesRead = uploadSlot(Limits.key(user));
       if (!filesRead) return json(res, 429, { error: 'files_busy' });
       try {
-        const body = await readJson(req, 32 * 1024 * 1024);
-        if (!body) return json(res, 413, { error: 'body too large or not JSON' });
         if (!mai[2]) return await ai.run(req, res, { room: mai[1], user, body, filesRead });
         return await ai.estimate(req, res, { room: mai[1], body });
       } finally { filesRead(); }
     }
-    const body = await readJson(req, 256 * 1024);
+    const body = await readJson(req, 256 * 1024, Limits.key(user));
     if (!body) return json(res, 413, { error: 'body too large or not JSON' });
+    // the room's instructions and meeting notes are kept per room: only for a
+    // room somebody is in (not for any name a script makes up)
+    if ((mai[2] === 'session' || mai[2] === 'instructions') && !rooms.get(mai[1])?.clients.size) {
+      return json(res, 409, { error: 'room not open' });
+    }
     if (mai[2] === 'session') return ai.sessionAction(req, res, { room: mai[1], user: id, body });
     if (mai[2] === 'instructions') return ai.setInstructions(req, res, { room: mai[1], user: id, body });
     return ai.report(req, res, { room: mai[1], runId: mai[2], user: id, body });
@@ -376,8 +438,8 @@ async function api(req, res, p, url) {
 
 // ---------- WebSocket ----------
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MSG });
-// what is queued on all sockets (clients that do not read keep it in memory)
-totals.queued = () => { let n = 0; for (const ws of wss.clients) n += ws.bufferedAmount; return n; };
+// all open sockets (what is queued on them is limited, see rooms.mjs)
+totals.sockets = () => wss.clients;
 
 // New connections per address (a join can send a large diagram): a burst for
 // tabs and reconnects, then one per second.
@@ -421,7 +483,8 @@ async function upgrade(req, socket, head) {
     log('reject /rt origin=' + (req.headers.origin || '-'));
     return reject(socket, 403, 'Forbidden');
   }
-  if (!connectAllowed(clientAddress(req, TRUST_PROXY))) return reject(socket, 429, 'Too Many Requests');
+  // per address (IPv6: per /64, where one client has many addresses)
+  if (!connectAllowed(addressKey(clientAddress(req, TRUST_PROXY)))) return reject(socket, 429, 'Too Many Requests');
   let roomId;
   try { roomId = assertRoomId(url.searchParams.get('room') || ''); } catch { return reject(socket, 400, 'Bad Request'); }
   const id = await identify(req, url);
@@ -430,13 +493,15 @@ async function upgrade(req, socket, head) {
   const role = access.role(roomId, url.searchParams);
   if (!role) return reject(socket, 403, 'Forbidden');
   if (socket.destroyed) return;
-  wss.handleUpgrade(req, socket, head, ws => onConnection(ws, roomId, id, url, role).catch(e => {
+  // the person behind the connection (for the limits per person)
+  const who = Limits.key({ ...id, ip: clientAddress(req, TRUST_PROXY) });
+  wss.handleUpgrade(req, socket, head, ws => onConnection(ws, roomId, id, url, role, who).catch(e => {
     log('connection failed', roomId, e.message);
     try { ws.close(1011, 'server error'); } catch {}
   }));
 }
 
-async function onConnection(ws, roomId, id, url, role) {
+async function onConnection(ws, roomId, id, url, role, who) {
   // Oversized or malformed frames make the ws library emit 'error' (and close
   // the socket with 1009 / 1002); without a listener that would crash the server.
   ws.on('error', e => log('ws error', roomId, e.code || e.message));
@@ -446,7 +511,7 @@ async function onConnection(ws, roomId, id, url, role) {
   if (pv !== COLLAB_PROTOCOL || (DRAWIO_VERSION && dv !== DRAWIO_VERSION)) {
     ws.send(JSON.stringify({ t: 'outdated', drawio: DRAWIO_VERSION, protocol: COLLAB_PROTOCOL }));
     ws.close(4001, 'outdated client');
-    log('reject outdated client', roomId, 'dv=' + dv, 'pv=' + pv);
+    log('reject outdated client', roomId, 'dv=' + forLog(dv), 'pv=' + forLog(url.searchParams.get('pv')));
     return;
   }
   // Listen right away: messages arriving while the room loads from storage
@@ -455,27 +520,36 @@ async function onConnection(ws, roomId, id, url, role) {
   let handle = null;
   ws.on('message', data => (handle ? handle(data) : early.push(data)));
   const room = getRoom(roomId);
+  if (!room) {
+    log('busy: too many rooms', roomId);
+    ws.close(1013, 'server busy');
+    return;
+  }
+  room.joining++;
   try {
     await room.ready;
   } catch {
     // Storage could not be read: refuse (the client retries) and forget the
     // room so that the next connection loads it again.
+    room.joining--;
     dropRoom(roomId, room);
     ws.close(1013, 'room unavailable');
     return;
   }
-  if (ws.readyState !== 1) return; // closed while loading
-  if (room.clients.size >= MAX_CLIENTS) {
-    ws.close(1013, 'room full');
+  room.joining--;
+  // Read-only connection: the server ignores its edits. With ACCESS_MODE=link
+  // the role comes from the key, otherwise from "view=1" (not enforced then).
+  const viewer = role === 'view';
+  const refused = ws.readyState !== 1 ? 'closed while loading' : room.admit(viewer, who);
+  if (refused) {
+    if (ws.readyState === 1) ws.close(1013, refused);
+    if (room.clients.size === 0) dropLater(roomId, room);
     return;
   }
   const sid = crypto.randomUUID().slice(0, 8);
   const since = url.searchParams.has('since') ? Number(url.searchParams.get('since')) : null;
-  // Read-only connection: the server ignores its edits. With ACCESS_MODE=link
-  // the role comes from the key, otherwise from "view=1" (not enforced then).
-  const viewer = role === 'view';
-  if (room.join(sid, ws, id.name, since, viewer) === false) { // server busy
-    if (room.clients.size === 0) setTimeout(() => { if (room.clients.size === 0) dropRoom(roomId, room); }, 60_000).unref();
+  if (room.join(sid, ws, id.name, since, viewer, who) === false) { // server busy
+    if (room.clients.size === 0) dropLater(roomId, room);
     return;
   }
   log('join', roomId, sid, id.name, 'clients=' + room.clients.size);
@@ -507,7 +581,7 @@ async function onConnection(ws, roomId, id, url, role) {
   };
   const dispatch = (msg, data) => {
     switch (msg.t) {
-      case 'op': room.op(sid, msg, data.length); break;
+      case 'op': room.op(sid, msg); break;
       case 'snapshot': room.snapshotFrom(sid, msg); break;
       case 'check': room.check(sid, msg); break;
       case 'cursor':
@@ -529,7 +603,8 @@ async function onConnection(ws, roomId, id, url, role) {
     if (room.clients.size === 0) {
       room.flush({ final: true });
       // keep the room (and its op tail) for a while for reconnects
-      // (only this Room object: after a reset the map may hold a newer one)
+      // (only this Room object: after a reset the map may hold a newer one);
+      // it makes way earlier when memory or the number of rooms is short
       setTimeout(() => {
         if (room.clients.size === 0) dropRoom(roomId, room);
       }, 10 * 60 * 1000).unref();
@@ -542,6 +617,10 @@ async function onConnection(ws, roomId, id, url, role) {
 setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws.isAlive) { ws.terminate(); continue; }
+    // more than 1 MB queued and nothing of it read since the last round
+    const queuedNow = ws.bufferedAmount;
+    if (queuedNow > 1024 * 1024 && ws.lastQueued !== undefined && queuedNow >= ws.lastQueued) { ws.terminate(); continue; }
+    ws.lastQueued = queuedNow;
     ws.isAlive = false;
     ws.pingToken = crypto.randomBytes(8);
     ws.ping(ws.pingToken);
@@ -573,6 +652,9 @@ async function testHook(p, url, res, req) {
     return res.end(JSON.stringify(room ? { seq: room.seq, snapshotSeq: room.snapshot.seq,
       ops: room.ops.length, clients: room.clients.size, mismatches: room.mismatches || 0,
       invalid: room.invalid || 0, drawio: DRAWIO_VERSION } : { drawio: DRAWIO_VERSION }));
+  } else if (p === '/__test/rooms') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify([...rooms.keys()]));
   } else if (p === '/__test/nosnap') {
     // ignore snapshot uploads of a room (to test joining before any snapshot)
     getRoom(url.searchParams.get('room')).noSnapshots = url.searchParams.get('on') !== '0';

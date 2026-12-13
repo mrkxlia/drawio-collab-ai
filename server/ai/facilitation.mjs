@@ -98,18 +98,26 @@ export function sessionBlock(s) {
   return lines.join('\n');
 }
 
+// rooms kept in memory (the most recently used; the files stay)
+const CACHED = 200;
+function remember(cache, room, v) {
+  cache.delete(room);
+  cache.set(room, v);
+  if (cache.size > CACHED) cache.delete(cache.keys().next().value);
+}
+
 export class Sessions {
   constructor(dataDir) { this.dir = path.join(dataDir, 'ai', 'sessions'); this.cache = new Map(); }
   file(room) { if (!ID.test(room)) throw new Error('bad room'); return path.join(this.dir, room + '.json'); }
   async get(room) {
-    if (this.cache.has(room)) return this.cache.get(room);
+    if (this.cache.has(room)) { const s = this.cache.get(room); remember(this.cache, room, s); return s; }
     let s = null;
     try { s = JSON.parse(await fs.readFile(this.file(room), 'utf8')); } catch { /* none */ }
-    if (s) this.cache.set(room, s);
+    remember(this.cache, room, s);
     return s;
   }
   async save(room, s) {
-    this.cache.set(room, s);
+    remember(this.cache, room, s);
     await fs.mkdir(this.dir, { recursive: true });
     await fs.writeFile(this.file(room), JSON.stringify(s));
   }

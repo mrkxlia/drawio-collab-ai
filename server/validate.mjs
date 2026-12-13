@@ -22,13 +22,41 @@ function shallow(v) {
   return true;
 }
 
+// The parts of a draw.io diff that clients look into before draw.io's own
+// patch code does: changed cells (diff.u.<page>.cells.u.<cell>) must be
+// objects, the base styles (sb.<page>.<cell>) strings or null. A crafted op
+// would otherwise make every client fail on it, on every join.
+function opShape(diff, sb) {
+  const pages = diff.u;
+  if (pages !== undefined) {
+    if (!isPlainObject(pages)) return false;
+    for (const pid in pages) {
+      const p = pages[pid];
+      if (!isPlainObject(p)) return false;
+      if (p.cells === undefined) continue;
+      if (!isPlainObject(p.cells)) return false;
+      const cu = p.cells.u;
+      if (cu === undefined) continue;
+      if (!isPlainObject(cu)) return false;
+      for (const cid in cu) if (!isPlainObject(cu[cid])) return false;
+    }
+  }
+  if (sb !== undefined) {
+    for (const pid in sb) {
+      if (!isPlainObject(sb[pid])) return false;
+      for (const cid in sb[pid]) if (sb[pid][cid] !== null && typeof sb[pid][cid] !== 'string') return false;
+    }
+  }
+  return true;
+}
+
 export function validateMessage(m) {
   if (!isPlainObject(m) || typeof m.t !== 'string') return false;
   switch (m.t) {
     case 'op':
       // sb: base styles of the cells whose style the op changes (style merge)
       return isStr(m.id, 100) && isPlainObject(m.diff) && (m.sb === undefined || isPlainObject(m.sb)) &&
-        shallow(m.diff) && (m.sb === undefined || shallow(m.sb));
+        shallow(m.diff) && (m.sb === undefined || shallow(m.sb)) && opShape(m.diff, m.sb);
     case 'snapshot':
       return Number.isInteger(m.seq) && typeof m.xml === 'string' &&
         (m.label === undefined || isStr(m.label, 60));

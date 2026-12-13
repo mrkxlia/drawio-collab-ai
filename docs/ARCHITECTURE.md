@@ -49,9 +49,9 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 
 | ファイル | 役割 |
 |---|---|
-| `server/server.mjs` | 静的配信（gzip・ETag・CSP）、WebSocket（Origin 検査・版の検査・人数上限）、ALB の認証ヘッダー検証、テスト用フック |
+| `server/server.mjs` | 静的配信（gzip・ETag・CSP・COOP、圧縮しないものはストリーム）、WebSocket（Origin 検査・版の検査・人数上限・部屋の数の上限）、ALB の認証ヘッダー検証、テスト用フック |
 | `server/validate.mjs` | 受信メッセージの検証と流量制限 |
-| `server/rooms.mjs` | ルーム：連番付与、中継、再接続用の op 保持、重複 op の排除、スナップショット、状態ハッシュの多数決 |
+| `server/rooms.mjs` | ルーム：連番付与、中継、再接続用の op 保持、重複 op の排除、スナップショット、状態ハッシュの多数決。全部屋の上限（未保存の編集は 1 人ごとにも・送信待ち・スナップショット）と、編集者の枠 |
 | `server/storage.mjs` | 保存先：ファイル（既定）／S3 |
 | `server/persist.mjs` | op ログ（クラッシュ復旧）と版の履歴（自動・名前付き、間引き） |
 | `server/access.mjs` | 共有リンク（HMAC の鍵で役割を決める。DB 不要） |
@@ -75,7 +75,7 @@ draw.io の差分・パッチ関数（`diffPages` / `patchPages`）は、draw.io
 
 | ファイル | 役割 |
 |---|---|
-| `public/collab-client.js` | draw.io 内で動く同期・プレゼンス処理 |
+| `public/collab-client.js` | draw.io 内で動く同期・プレゼンス処理（同じオリジンの部屋のページの iframe の中でだけ動く） |
 | `public/PreConfig.js` / `PostConfig.js` | draw.io の設定ファイルを差し替え（エクスポートサーバー無効化、リンク先を自サーバーに、同期クライアント読み込み） |
 | `public/room.html` / `room.js` / `app.css` | 埋め込み親ページ（接続状態、参加者と追従、共有、版の履歴、通知、ダウンロード） |
 | `public/index.html` / `lobby.js` | 入口（ルームを開く／新しい図を作成） |

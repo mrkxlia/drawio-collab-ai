@@ -18,6 +18,7 @@ export const LIMITS = {
   textChars: 100_000,                // per file, after extraction
   totalTextChars: 200_000,
   officeImages: 8,                   // pictures taken from one Office file
+  imagesBytes: 20 * 1024 * 1024,     // all pictures of a request together (decoded; Office pictures unpack)
   unzipBytes: 150 * 1024 * 1024,     // declared size of the parts read from a zip
   zipEntries: 3000,                  // parts read from a zip (slides, sheets, pictures)
   sheetRows: 2000,
@@ -69,6 +70,7 @@ export function checkAttachmentList(list) {
 export function readAttachments(list, { pdf = true, image = true, office = false } = {}) {
   const blocks = [], meta = [];
   let textBudget = LIMITS.totalTextChars;
+  const images = { left: LIMITS.imagesBytes };
   (list || []).forEach((a, i) => {
     const name = cleanName(a.name);
     const buf = Buffer.from(a.data, 'base64');
@@ -91,7 +93,7 @@ export function readAttachments(list, { pdf = true, image = true, office = false
         _pdf: { index: i + 1, name, native: pdf } });
       meta.push({ name, kind: 'pdf', bytes: buf.length, sha256 });
     } else if (kind === 'zip') {
-      const doc = readOffice(buf, name, { images: image });
+      const doc = readOffice(buf, name, { images: image, budget: images });
       const text = cut(doc.text, Math.min(LIMITS.textChars, textBudget));
       textBudget -= text.length;
       // escaped like the text files, so that a document cannot close the tag
@@ -130,7 +132,7 @@ function cut(s, n) {
 }
 
 // ---------- Office (Open XML) ----------
-function readOffice(buf, name, { images: withImages = true } = {}) {
+function readOffice(buf, name, { images: withImages = true, budget = { left: LIMITS.imagesBytes } } = {}) {
   let entries;
   const wanted = p => /^(word\/document\.xml|ppt\/presentation\.xml|ppt\/_rels\/presentation\.xml\.rels|ppt\/slides\/slide\d+\.xml|ppt\/slides\/_rels\/slide\d+\.xml\.rels|xl\/workbook\.xml|xl\/_rels\/workbook\.xml\.rels|xl\/sharedStrings\.xml|xl\/worksheets\/sheet\d+\.xml|(word|ppt|xl)\/media\/[^/]+)$/.test(p);
   try {
@@ -170,8 +172,8 @@ function readOffice(buf, name, { images: withImages = true } = {}) {
     if (!withImages) skipped.push(`${p} (this model reads no images)`);
     else if (!k || !IMAGE_TYPES[k]) skipped.push(`${p} (format)`);
     else if (b.length > LIMITS.imageBytes) skipped.push(`${p} (too large)`);
-    else if (images.length >= LIMITS.officeImages) skipped.push(`${p} (limit)`);
-    else images.push({ part: p, kind: k, data: b.toString('base64') });
+    else if (images.length >= LIMITS.officeImages || b.length > budget.left) skipped.push(`${p} (limit)`);
+    else { budget.left -= b.length; images.push({ part: p, kind: k, data: b.toString('base64') }); }
   }
   let text = out.text;
   if (skipped.length) text += `\n[pictures not shown: ${skipped.join(', ')}]`;

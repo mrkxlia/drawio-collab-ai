@@ -157,14 +157,16 @@ test('room: a viewer cannot make editors reload, but is still checked; one vote 
 test('room: edits without a snapshot and the catch-up tail are bounded', () => {
   const { room, got } = roomWith(['ed', false]);
   const MB = 1024 * 1024;
-  for (let i = 1; i <= 101; i++) room.op('ed', { id: 'o' + i, diff: {} }, MB);
+  // ops of just under 1 MB each (counted as the text kept)
+  for (let i = 1; i <= 101; i++) room.op('ed', { id: 'o' + i, diff: { x: 'a'.repeat(MB - 200) } });
   assert.equal(room.ops.length, 100);
   assert.ok(got.ed.includes('close 1008'));
   room.snapshotFrom('ed', { seq: 100, xml: '<mxfile/>' });
   clearTimeout(room.saveTimer);
   assert.equal(room.ops.length, 16);
-  assert.equal(room.opBytes, 16 * MB);
+  assert.equal(room.opBytes, room.ops.reduce((n, o) => n + o.raw.length, 0));
   assert.equal(room.sizes.size, 16);
+  room.dispose();
   // small edits: the tail is counted in edits, everything after the snapshot stays
   const small = roomWith(['ed', false]).room;
   for (let i = 1; i <= 700; i++) small.op('ed', { id: 'o' + i, diff: {} });
@@ -172,6 +174,7 @@ test('room: edits without a snapshot and the catch-up tail are bounded', () => {
   small.snapshotFrom('ed', { seq: 650, xml: '<mxfile/>' });
   clearTimeout(small.saveTimer);
   assert.equal(small.ops[0].seq, 201);
+  small.dispose();
 });
 
 test('history: a room has at most 500 named versions; automatic ones go on', async () => {
@@ -215,14 +218,15 @@ test('F7: ops are kept as text and joined as text; a large welcome is refused wh
   let got = null;
   room.join('b', { readyState: 1, send: m => { got = JSON.parse(m); }, close() {} }, 'b', null, false);
   assert.equal(got.ops[0].diff.big.length, 2 * 1024 * 1024);
-  const queued = totals.queued;
+  const sockets = totals.sockets;
   try {
-    totals.queued = () => 600 * 1024 * 1024;
+    // 600 sockets with 1 MB queued each (not cut off: under 1 MB is normal)
+    totals.sockets = () => Array.from({ length: 600 }, () => ({ readyState: 1, bufferedAmount: 1024 * 1024 }));
     let closed = null;
     assert.equal(room.join('c', { readyState: 1, send() {}, close: code => { closed = code; } }, 'c', null, false), false);
     assert.equal(closed, 1013);
     assert.equal(room.clients.has('c'), false);
-  } finally { totals.queued = queued; }
+  } finally { totals.sockets = sockets; }
   room.dispose();
 });
 
@@ -345,4 +349,171 @@ test('R14: after a failed write the log is written anew from memory', async t =>
   await settle();
   const again = await open();
   assert.deepEqual(again.ops.map(o => o.seq), [1, 2, 3, 4, 5]);
+});
+
+// ---------- Claude Security scan, 2026-12-13 (F1-F14) ----------
+import { memSize, shed, evictIdle } from './rooms.mjs';
+import { parseContext, applyOps } from './ai/layout.mjs';
+import { RoomInstructions } from './ai/custom.mjs';
+
+const MB = 1024 * 1024;
+const fakeWs = (got = []) => ({ readyState: 1, bufferedAmount: 0, send: m => got.push(JSON.parse(m).t), close: code => got.push('close ' + code), terminate() {} });
+
+test('S1: one person cannot fill the unsaved edits of everybody', () => {
+  const room = new Room('s1', { storage: { load: async () => null, save: async () => {} } });
+  const a = [], b = [];
+  room.join('a', fakeWs(a), 'a', null, false, 'ip:1.1.1.1');
+  room.join('b', fakeWs(b), 'b', null, false, 'ip:2.2.2.2');
+  const held = totals.byWho.get('ip:1.1.1.1') || 0;
+  try {
+    totals.byWho.set('ip:1.1.1.1', 128 * MB); // a's share is used up (in other rooms)
+    room.op('a', { id: 'x1', diff: { v: 1 } });
+    assert.ok(a.includes('close 1008'));
+    room.op('b', { id: 'x2', diff: { v: 2 } }); // b is not refused because of a
+    assert.ok(b.includes('ack'));
+    assert.equal(b.includes('close 1008'), false);
+  } finally { totals.byWho.set('ip:1.1.1.1', held); }
+  room.dispose();
+  assert.equal(totals.byWho.has('ip:2.2.2.2'), false); // released with the room
+});
+
+test('S2: viewers cannot take the slots kept for editors; connections per person', () => {
+  const room = new Room('s2', { storage: { load: async () => null, save: async () => {} }, maxClients: 5, editorSlots: 2, maxPerUser: 3 });
+  for (let i = 0; i < 3; i++) {
+    assert.equal(room.admit(true, 'v' + i), null);
+    room.join('v' + i, fakeWs(), 'v', null, true, 'v' + i);
+  }
+  assert.equal(room.admit(true, 'v9'), 'room full'); // 3 viewers = 5 - 2 kept for editors
+  assert.equal(room.admit(false, 'e1'), null);        // an editor still gets in
+  room.join('e1', fakeWs(), 'e', null, false, 'p');
+  room.join('e2', fakeWs(), 'e', null, false, 'p');
+  assert.equal(room.admit(false, 'x'), 'room full');
+  const many = new Room('s2b', { storage: { load: async () => null, save: async () => {} }, maxPerUser: 2 });
+  many.join('a', fakeWs(), 'a', null, false, 'p');
+  many.join('b', fakeWs(), 'b', null, false, 'p');
+  assert.equal(many.admit(false, 'p'), 'too many connections');
+  assert.equal(many.admit(false, 'q'), null);
+  // 0: no limit per person (people behind one NAT address)
+  const nat = new Room('s2c', { storage: { load: async () => null, save: async () => {} } });
+  for (let i = 0; i < 30; i++) nat.join('n' + i, fakeWs(), 'n', null, false, 'p');
+  assert.equal(nat.admit(false, 'p'), null);
+});
+
+test('S4: sockets that do not read make way for a large welcome', () => {
+  const room = new Room('s4', { storage: { load: async () => null, save: async () => {} } });
+  room.join('ed', fakeWs(), 'ed', null, false, 'p');
+  room.op('ed', { id: 'o1', diff: { big: 'x'.repeat(2 * MB) } });
+  const stuck = Array.from({ length: 20 }, () => ({ readyState: 1, bufferedAmount: 30 * MB, terminate() { this.readyState = 3; } }));
+  const sockets = totals.sockets;
+  try {
+    totals.sockets = () => stuck;
+    const got = [];
+    assert.equal(room.join('new', fakeWs(got), 'new', null, false, 'q'), true);
+    assert.deepEqual(got, ['welcome']);
+    assert.ok(stuck.filter(w => w.readyState === 3).length >= 3); // the stuck ones were cut off
+    assert.equal(shed(0), true);
+  } finally { totals.sockets = sockets; }
+  room.dispose();
+});
+
+test('S13: unsaved edits are counted as the text kept, not as the bytes received', () => {
+  const room = new Room('s13', { storage: { load: async () => null, save: async () => {} } });
+  room.join('ed', fakeWs(), 'ed', null, false, 'p');
+  const msg = JSON.parse('{"t":"op","id":"n1","diff":{"a":[' + Array(1000).fill('1e20').join(',') + '],"b":"€"}}');
+  room.op('ed', msg);
+  const raw = room.ops[0].raw;
+  assert.ok(raw.includes('100000000000000000000'));
+  assert.equal(room.opBytes, raw.length * 2); // written out, and two bytes per character
+  assert.equal(memSize('abc'), 3);
+  assert.equal(memSize('ab€'), 6);
+  room.dispose();
+});
+
+test('S14: snapshots of all rooms are limited; rooms nobody is in make way', () => {
+  const store = { load: async () => null, save: async () => {} };
+  const rooms = new Map();
+  const before = totals.snapshots;
+  const idle = new Room('s14a', { storage: store });
+  idle.setSnapshot({ xml: 'x'.repeat(MB), seq: 3 });
+  idle.savedSnapshot = idle.snapshot; // saved, nobody in it
+  const busy = new Room('s14b', { storage: store });
+  busy.join('ed', fakeWs(), 'ed', null, false, 'p');
+  rooms.set('s14a', idle);
+  rooms.set('s14b', busy);
+  assert.equal(totals.snapshots, before + MB + busy.snapBytes); // busy: the empty diagram and its copy for joins
+  assert.equal(busy.idle(), false);
+  idle.joining = 1; // a connection is loading it: kept
+  assert.deepEqual(evictIdle(rooms, { bytes: 1 }), { freed: 0, dropped: 0 });
+  idle.joining = 0;
+  assert.deepEqual(evictIdle(rooms, { bytes: 1 }), { freed: MB, dropped: 1 });
+  assert.deepEqual([...rooms.keys()], ['s14b']);
+  assert.equal(totals.snapshots, before + busy.snapBytes);
+  // memory full and nothing to drop: the snapshot is refused
+  const evict = totals.evict;
+  try {
+    totals.evict = () => {};
+    busy.op('ed', { id: 'o', diff: { a: 1 } });
+    const was = totals.snapshots;
+    totals.snapshots = 1024 * MB;
+    const xml = '<mxfile>' + 'x'.repeat(10_000) + '</mxfile>'; // larger than the one it replaces
+    busy.snapshotFrom('ed', { seq: 1, xml });
+    assert.equal(busy.snapshot.seq, 0);
+    totals.snapshots = was;
+    busy.snapshotFrom('ed', { seq: 1, xml });
+    assert.equal(busy.snapshot.seq, 1);
+  } finally { totals.evict = evict; }
+  clearTimeout(busy.saveTimer);
+  busy.saveTimer = null;
+  busy.dispose();
+  assert.equal(totals.snapshots, before);
+});
+
+test('S6: an op whose changed cells or base styles are not objects / strings is refused', () => {
+  const op = (diff, sb) => validateMessage({ t: 'op', id: 'a', diff, ...(sb ? { sb } : {}) });
+  assert.equal(op({ u: { p: { cells: { u: { c: 1 } } } } }, { p: { c: null } }), false);
+  assert.equal(op({ u: { p: { cells: { u: { c: 'x' } } } } }), false);
+  assert.equal(op({ u: { p: 'x' } }), false);
+  assert.equal(op({ u: { p: { cells: { u: { c: { style: 's' } } } } } }, { p: { c: 1 } }), false);
+  assert.equal(op({ u: { p: { cells: { u: { c: { style: 's' } } } } } }, { p: { c: 'base' } }), true);
+  assert.equal(op({ u: { p: { cells: { i: [{ id: 'n' }], r: ['c'], u: { c: { geometry: {} } } }, name: 'P' } }, f: {} }), true);
+});
+
+test('S7: pictures of all Office files of a request together are limited', () => {
+  // a docx with 8 pictures of 3.7 MB of zeros (a few KB packed)
+  const png = Buffer.alloc(Math.floor(3.7 * MB));
+  png.set([0x89, 0x50, 0x4e, 0x47], 0);
+  const parts = { '[Content_Types].xml': strToU8('<Types/>'), 'word/document.xml': strToU8('<w:t>a</w:t>') };
+  for (let i = 1; i <= 8; i++) parts[`word/media/image${i}.png`] = new Uint8Array(png);
+  const data = Buffer.from(zipSync(parts)).toString('base64');
+  assert.ok(data.length < 1024 * 1024);
+  const { blocks } = readDirect(Array.from({ length: 5 }, (_, i) => ({ name: i + '.docx', data })), { image: true });
+  const bytes = blocks.filter(b => b.type === 'image').reduce((n, b) => n + Buffer.from(b.source.data, 'base64').length, 0);
+  assert.ok(bytes <= 20 * MB, bytes);
+  assert.ok(bytes > 15 * MB); // the budget is used, not refused outright
+});
+
+test('S11: deleting a cell with a long chain of content stays fast', () => {
+  const n = 20_000;
+  const lines = [];
+  for (let i = n; i >= 1; i--) lines.push(`<v id="k${i}" parent="k${i - 1}" x="0" y="0" w="1" h="1"/>`); // deepest first
+  lines.push('<v id="k0" parent="1" x="0" y="0" w="1" h="1"/>');
+  const cells = parseContext(lines.join('\n'));
+  const t = Date.now();
+  const { cells: out } = applyOps(cells, [{ op: 'delete', id: 'k0' }]);
+  assert.ok(Date.now() - t < 1000, `${Date.now() - t} ms`);
+  assert.equal(out.size, 0);
+  // and the closure is the same as before: content, edges to it, edges inside it
+  const c = parseContext('<v id="a" parent="1"/>\n<v id="b" parent="a"/>\n<v id="z" parent="1"/>\n<e id="e1" parent="1" source="b" target="z"/>\n<e id="e2" parent="1" source="z" target="z"/>');
+  assert.deepEqual([...applyOps(c, [{ op: 'delete', id: 'a' }]).cells.keys()], ['z', 'e2']);
+  // the diagram text gives at most 20,000 cells
+  assert.equal(parseContext(Array.from({ length: 25_000 }, (_, i) => `<v id="m${i}"/>`).join('\n')).size, 20_000);
+});
+
+test('S3: instructions of many rooms do not stay in memory', async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'ins-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ri = new RoomInstructions(dir);
+  for (let i = 0; i < 300; i++) await ri.set('room' + i, 'text ' + i, 'me');
+  assert.ok(ri.cache.size <= 200);
+  assert.equal((await ri.get('room0')).text, 'text 0'); // still on disk
 });

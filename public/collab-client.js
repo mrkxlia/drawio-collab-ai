@@ -21,6 +21,12 @@
 (function () {
   'use strict';
   if (typeof urlParams === 'undefined' || !urlParams.room) return;
+  // Only inside the room page (/r/...) of this site. Opened by another site
+  // (a popup or a frame), draw.io's embed messages would let that site read
+  // and change the room with the user's login.
+  try {
+    if (window.parent === window || window.opener || window.parent.location.origin !== location.origin) return;
+  } catch (e) { return; } // a parent of another origin
 
   var ROOM = urlParams.room;
   var NAME = urlParams.name || 'guest';
@@ -38,6 +44,8 @@
   })();
 
   var PROTOCOL = 4;         // must match COLLAB_PROTOCOL in server.mjs
+  var EMPTY_XML = '<mxfile><diagram id="page-1" name="Page-1"><mxGraphModel><root>' +
+    '<mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel></diagram></mxfile>';
   function socketUrl(since) {
     return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host +
       '/rt?room=' + encodeURIComponent(ROOM) + '&name=' + encodeURIComponent(NAME) +
@@ -322,6 +330,7 @@
     }
 
     function copy(o) { return JSON.parse(JSON.stringify(o)); }
+    function isObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
 
     // The diff of an op for the given state: styles merged with the current ones.
     function resolveDiff(pages, op) {
@@ -332,9 +341,9 @@
         for (var pid in op.sb) {
           var pu = diff[EditorUi.DIFF_UPDATE][pid];
           var cu = pu && pu.cells && pu.cells[EditorUi.DIFF_UPDATE];
-          if (!cu) continue;
+          if (!isObj(cu) || !isObj(op.sb[pid])) continue;
           for (var cid in op.sb[pid]) {
-            if (!cu[cid] || !('style' in cu[cid])) continue;
+            if (!isObj(cu[cid]) || !('style' in cu[cid])) continue;
             var cell = find(pid, cid);
             if (!cell) continue;
             var cur = cell.style == null ? null : cell.style;
@@ -355,9 +364,29 @@
       return ui.patchPages(pages, resolveDiff(pages, op), true);
     }
 
+    // An op that cannot be applied is skipped, not retried: every client has
+    // the same state and fails on it the same way, so they stay equal, and a
+    // reload would only meet the same op again (the room could never load).
     function applyOp(op) {
-      confirmed = applyToPages(confirmed, op);
-      confirmedAttrs = patchAttrs(confirmedAttrs, op.diff[EditorUi.DIFF_FILE]);
+      try {
+        confirmed = applyToPages(confirmed, op);
+        confirmedAttrs = patchAttrs(confirmedAttrs, op.diff[EditorUi.DIFF_FILE]);
+      } catch (e) {
+        console.error('collab: op ' + op.seq + ' skipped', e);
+        api.skipped = (api.skipped || 0) + 1;
+      }
+    }
+
+    // The pages of a snapshot. Pages that cannot be read are left out (and an
+    // empty page if none is left), instead of failing on every join.
+    function pagesOfSnapshot(xml) {
+      try { return ui.getPagesForXml(xml); } catch (e) {
+        console.error('collab: snapshot unreadable', e);
+        api.skipped = (api.skipped || 0) + 1;
+      }
+      var pages = [];
+      try { pages = ui.getPagesForXml(xml, true).filter(Boolean); } catch (e) { /* not XML */ }
+      return pages.length ? pages : ui.getPagesForXml(EMPTY_XML);
     }
 
     // The document the user should see: confirmed + own pending ops.
@@ -774,7 +803,7 @@
       flushLocal();
       var before = touchedBefore();
       if (msg.mode === 'full') {
-        confirmed = ui.getPagesForXml(msg.snapshot.xml);
+        confirmed = pagesOfSnapshot(msg.snapshot.xml);
         confirmedAttrs = attrsOfXml(msg.snapshot.xml);
       }
       applySequenced(msg.ops);

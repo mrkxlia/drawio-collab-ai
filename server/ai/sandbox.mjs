@@ -7,12 +7,15 @@
 // no environment variables (no API keys). PARALLEL jobs run at a time, the
 // others wait.
 import { fork } from 'node:child_process';
+import v8 from 'node:v8';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { AttachmentError, readAttachments as read } from './attachments.mjs';
 
 const JOB_MS = 20_000, HEAP_MB = 512, PARALLEL = 2;
 const MEMORY_MB = Number(process.env.SANDBOX_MEMORY_MB || 1024);
+// largest answer taken from a child: what comes back lands in the server's memory
+const MAX_REPLY = 128 * 1024 * 1024;
 
 if (process.env.COLLAB_SANDBOX_CHILD === '1' && process.send) {
   try { writeFileSync('/proc/self/oom_score_adj', '1000'); } catch { /* not Linux */ }
@@ -23,6 +26,9 @@ if (process.env.COLLAB_SANDBOX_CHILD === '1' && process.send) {
     } catch (e) {
       reply = { error: String(e && e.message), code: e instanceof AttachmentError ? e.code : null, file: e && e.file };
     }
+    try {
+      if (v8.serialize(reply).length > MAX_REPLY) reply = { error: 'too_large', code: 'too_large' };
+    } catch { reply = { error: 'not serializable' }; }
     process.send(reply, () => process.exit(0));
   });
 }

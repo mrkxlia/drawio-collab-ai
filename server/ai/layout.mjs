@@ -11,6 +11,8 @@
 const ATTR = /([A-Za-z_]+)="([^"]*)"/g;
 const unesc = s => s.replace(/&#10;/g, '\n').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 const MAX_ISSUES = 12;
+// cells read from the diagram text (the browser sends at most 800,000 characters)
+const MAX_CELLS = 20_000;
 
 function styleKey(style, key) {
   const m = new RegExp('(?:^|;)' + key + '=([^;]*)').exec(style || '');
@@ -26,6 +28,7 @@ export function parseContext(text) {
     const a = {};
     for (const [, k, v] of line.matchAll(ATTR)) a[k] = unesc(v);
     if (!a.id) continue;
+    if (cells.size >= MAX_CELLS && !cells.has(a.id)) break;
     const c = { kind: m[1], parent: a.parent || null, style: a.style || '', label: a.label || '' };
     if (m[1] === 'v') for (const k of ['x', 'y', 'w', 'h']) c[k] = Number(a[k]) || 0;
     if (m[1] === 'e') { c.source = a.source || null; c.target = a.target || null; }
@@ -53,15 +56,18 @@ export function applyOps(cells, ops) {
       if (o.style_set) for (const [k, v] of Object.entries(o.style_set)) c.style = setKey(c.style, k, v);
       if (o.style_unset) for (const k of o.style_unset) c.style = setKey(c.style, k, null);
     } else if (o.op === 'delete') {
-      // the cell, its content and connected edges
+      // the cell, its content and connected edges (one pass over an index,
+      // not a pass over all cells for every level)
+      const next = new Map(); // id -> cells inside it or connected to it
+      const link = (from, id) => { if (from == null) return; const l = next.get(from); if (l) l.push(id); else next.set(from, [id]); };
+      for (const [id, c] of out) {
+        link(c.parent, id);
+        if (c.kind === 'e') { link(c.source, id); link(c.target, id); }
+      }
       const gone = new Set([o.id]);
-      let grew = true;
-      while (grew) {
-        grew = false;
-        for (const [id, c] of out) {
-          if (gone.has(id)) continue;
-          if ((c.parent && gone.has(c.parent)) || (c.kind === 'e' && (gone.has(c.source) || gone.has(c.target)))) { gone.add(id); grew = true; }
-        }
+      const queue = [o.id];
+      while (queue.length) {
+        for (const id of next.get(queue.pop()) || []) if (!gone.has(id)) { gone.add(id); queue.push(id); }
       }
       for (const id of gone) { out.delete(id); touched.delete(id); }
     }
