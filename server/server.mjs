@@ -80,7 +80,7 @@ function dropAllRooms() {
 function getRoom(id) {
   let r = rooms.get(id);
   if (!r) {
-    r = new Room(id, { storage, oplog, history, access, log });
+    r = new Room(id, { storage, oplog, history, access, log, maxMessage: MAX_MSG });
     rooms.set(id, r);
   }
   return r;

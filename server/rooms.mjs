@@ -10,6 +10,7 @@
 //   snapshot  full XML at some seq (uploaded by clients, persisted to storage)
 //   ops       ops after the snapshot (plus a tail kept for reconnect catch-up),
 //             also appended to the op log so that a crash loses nothing
+import crypto from 'node:crypto';
 
 const OP_TAIL = 500;          // ops kept for reconnect catch-up
 const TAIL_BYTES = 16 * 1024 * 1024; // ... and at most this much of them
@@ -32,6 +33,9 @@ export const EMPTY_XML =
   '<mxfile><diagram id="page-1" name="Page-1"><mxGraphModel><root>' +
   '<mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel></diagram></mxfile>';
 
+// hash of a stored diagram (op log: which snapshot was being saved)
+export const digest = xml => crypto.createHash('sha256').update(xml).digest('base64url');
+
 // bytes of unsaved edits of all rooms, and of what is queued on all sockets
 export const totals = { waiting: 0, queued: () => 0 };
 
@@ -44,8 +48,9 @@ export function storedOp(o, text) {
 }
 
 export class Room {
-  constructor(id, { storage, oplog = null, history = null, access = null, log = () => {} }) {
+  constructor(id, { storage, oplog = null, history = null, access = null, log = () => {}, maxMessage = 8 * 1024 * 1024 }) {
     this.id = id;
+    this.maxMessage = maxMessage; // largest message a client may send (told in the welcome)
     this.storage = storage;
     this.oplog = oplog;
     this.history = history;
@@ -83,6 +88,19 @@ export class Room {
     try {
       const saved = this.oplog && await this.oplog.load(this.id);
       if (saved) {
+        // the stored diagram already holds the ops up to "saving" (the server
+        // stopped before the op log was compacted)
+        let base = saved.snapshotSeq;
+        if (saved.saving && xml && digest(xml) === saved.saving.sha) base = saved.saving.seq;
+        // ops follow each other without a gap; one after a gap would be
+        // applied to a state it was not made for
+        let n = 0;
+        while (n < saved.ops.length && saved.ops[n].seq <= base) n++;
+        const ops = [];
+        for (let i = n; i < saved.ops.length && saved.ops[i].seq === base + ops.length + 1; i++) ops.push(saved.ops[i]);
+        if (n + ops.length < saved.ops.length) this.log('op log gap', this.id, 'after seq ' + (base + ops.length) + ', ' + (saved.ops.length - n - ops.length) + ' ops dropped');
+        saved.snapshotSeq = base;
+        saved.ops = ops;
         this.snapshot.seq = saved.snapshotSeq;
         this.ops = saved.ops;
         this.seq = saved.ops.length ? saved.ops[saved.ops.length - 1].seq : saved.snapshotSeq;
@@ -119,7 +137,7 @@ export class Room {
     const color = COLORS[this.colorIdx++ % COLORS.length];
     this.clients.set(sid, { ws, name, color, viewer });
     const role = viewer ? 'view' : 'edit';
-    const common = { t: 'welcome', sid, color, seq: this.seq, role,
+    const common = { t: 'welcome', sid, color, seq: this.seq, role, limit: this.maxMessage,
       links: this.access ? this.access.links(this.id, role) : null, peers: this.peers() };
 
     // Catch-up path: the client only missed a few ops.
@@ -186,7 +204,15 @@ export class Room {
     }
     // Write-behind (appends of a room are serialized): relaying does not wait
     // for the disk, a crash can only lose the last few milliseconds.
-    if (this.oplog) this.oplog.append(this.id, op).catch(e => this.log('op log append failed', this.id, e.message));
+    // after a failed write the log has a gap: later ops are not appended
+    // (a load would drop them anyway) until it is written anew from memory
+    if (this.oplog && !this.oplogBroken) {
+      this.oplog.append(this.id, op).catch(e => {
+        this.log('op log append failed', this.id, e.message);
+        this.oplogBroken = true;
+        this.scheduleSave();
+      });
+    }
     this.trim();
     this.send(c.ws, { t: 'ack', id: msg.id, seq });
     this.broadcast(op.raw, sid);
@@ -294,17 +320,41 @@ export class Room {
     return run;
   }
 
+  // Writes the op log anew from memory: the ops after seq (the stored diagram).
+  async compactLog(seq) {
+    const broken = this.oplogBroken;
+    this.oplogBroken = false; // appends from now on go after the rewritten log
+    try {
+      await this.oplog.compact(this.id, seq, this.ops);
+    } catch (e) {
+      this.oplogBroken = this.oplogBroken || broken;
+      throw e;
+    }
+  }
+
   async flushNow({ final = false } = {}) {
     if (this.dead || this.failed) return; // test hook: crashed / never loaded
     const snap = this.snapshot;
     if (snap !== this.savedSnapshot && snap.seq !== 0) {
       try {
+        if (this.oplog) await this.oplog.markSaving(this.id, snap.seq, snap.xml);
         await this.storage.save(this.id, snap.xml);
         this.savedSnapshot = snap;
-        if (this.oplog) await this.oplog.compact(this.id, snap.seq, this.ops);
+        if (this.oplog) await this.compactLog(snap.seq);
       } catch (e) {
         this.log('save failed', this.id, e.message);
         this.scheduleSave(); // retry later
+        return;
+      }
+    }
+    // a failed append and no new snapshot to save: the log is repaired here
+    // (the stored diagram is at snapshot.seq, the ops after it are all in memory)
+    if (this.oplogBroken && this.oplog && (snap === this.savedSnapshot || snap.seq === 0)) {
+      try {
+        await this.compactLog(snap.seq);
+      } catch (e) {
+        this.log('op log rewrite failed', this.id, e.message);
+        this.scheduleSave();
         return;
       }
     }

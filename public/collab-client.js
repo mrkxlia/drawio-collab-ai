@@ -121,6 +121,10 @@
     var flushTimer = null, snapTimer = null;
 
     var forceFull = false;    // next connect asks for the full state
+    // The server closes the connection on a larger message (and the client
+    // would send it again on every reconnect): told in the welcome.
+    var maxMessage = 8 * 1024 * 1024;
+    var warnedSnapshot = false;
     var outdated = false;     // server runs another draw.io build: reload needed
     var idle = false;         // disconnected because nobody used this tab
     var failures = 0;         // connection attempts that failed in a row
@@ -149,6 +153,13 @@
         window.parent.postMessage(JSON.stringify(msg), location.origin);
       } catch (e) { /* ignore */ }
     }
+
+    // Does the message text fit into one message to the server (UTF-8 bytes)?
+    function fits(text) {
+      if (text.length * 3 <= maxMessage) return true;
+      return text.length <= maxMessage && new TextEncoder().encode(text).length <= maxMessage;
+    }
+    var MB = function (n) { return Math.round(n / 1048576) + ' MB'; };
 
     function notify(kind, text, extra) {
       var msg = { collab: 'notice', kind: kind, text: text };
@@ -527,8 +538,23 @@
         }
       }
       if (sb) op.sb = sb;
+      var text = opText(op);
+      if (!fits(text)) {
+        // cannot be shared (opening a very large diagram, a huge image):
+        // the editor goes back to confirmed + pending
+        api.tooLarge = (api.tooLarge || 0) + 1;
+        console.warn('collab: change too large to send', text.length);
+        notify('warn', 'この変更は大きすぎて共有できないため、取り消しました（1 回の変更は ' + MB(maxMessage) +
+          ' まで）。画像を小さくするか、図を分けてください');
+        render();
+        shadow = clonePages();
+        shadowAttrs = readAttrs(ui.fileNode);
+        clearDirty();
+        emit();
+        return;
+      }
       pending.push(op);
-      sendOp(op); // first: the others need not wait for the local bookkeeping
+      if (ws && ws.readyState === 1) ws.send(text); // first: the others need not wait for the local bookkeeping
       advanceShadow(op.diff);
       shadowAttrs = attrs;
       clearDirty();
@@ -549,10 +575,13 @@
       shadow = clonePages();
     }
 
-    function sendOp(op) {
+    function opText(op) {
       var m = { t: 'op', id: op.id, diff: op.diff };
       if (op.sb) m.sb = op.sb;
-      send(m);
+      return JSON.stringify(m);
+    }
+    function sendOp(op) {
+      if (ws && ws.readyState === 1) ws.send(opText(op));
     }
 
     function scheduleFlush() {
@@ -601,7 +630,14 @@
         if (!ready || !confirmed || !ws || ws.readyState !== 1) return;
         acksSinceSnapshot = 0;
         // the confirmed state is exactly the server state at lastSeq
-        send({ t: 'snapshot', seq: lastSeq, xml: confirmedXml() });
+        var text = JSON.stringify({ t: 'snapshot', seq: lastSeq, xml: confirmedXml() });
+        if (fits(text)) { ws.send(text); return; }
+        // the edits are still shared and kept (op log), but not merged into the saved diagram
+        api.snapshotTooLarge = (api.snapshotTooLarge || 0) + 1;
+        if (!warnedSnapshot) {
+          warnedSnapshot = true;
+          notify('warn', 'この図は ' + MB(maxMessage) + ' を超えたため、まとめて保存できません。画像を小さくするか、図を分けてください');
+        }
       }, delay);
     }
 
@@ -728,6 +764,7 @@
     function onWelcome(msg) {
       mySid = msg.sid;
       api.sid = msg.sid;
+      if (msg.limit > 0) maxMessage = msg.limit;
       api.peers = msg.peers;
       api.color = msg.color;
       api.role = msg.role;
@@ -1097,7 +1134,9 @@
         var t0 = Date.now();
         (function wait() {
           if (pending.length && Date.now() - t0 < 5000) return setTimeout(wait, 100);
-          send({ t: 'snapshot', seq: lastSeq, xml: confirmedXml(), label: String(label || '').slice(0, 60) });
+          var text = JSON.stringify({ t: 'snapshot', seq: lastSeq, xml: confirmedXml(), label: String(label || '').slice(0, 60) });
+          if (!fits(text)) { post({ collab: 'version', ok: false }); return resolve(false); }
+          if (ws && ws.readyState === 1) ws.send(text);
           resolve(true);
         })();
       });

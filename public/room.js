@@ -83,7 +83,7 @@
           toast(n ? n + ' 個の図形を復元しました（Ctrl+Z で取り消し）' : '復元できる図形はありません');
         }]] : [], 'warn', 15000);
       } else {
-        toast(msg.text);
+        toast(msg.text, [], msg.kind === 'warn' ? 'warn' : '', msg.kind === 'warn' ? 15000 : 6000);
       }
     } else if (msg.collab === 'ai') {
       onAiEvent(msg.msg || {});

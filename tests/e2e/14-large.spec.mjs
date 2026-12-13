@@ -148,3 +148,24 @@ test("other people's moving cursors do not delay edits", async ({ browser }) => 
   await expectConverged([A, B]);
   await closeAll([A, B]);
 });
+
+// REVIEW.md R18: a change larger than one message (opening a very large
+// diagram, a huge image) used to make the server close the connection, and the
+// browser sent it again on every reconnect.
+test('a change too large to send is undone with a notice; the connection stays', async ({ browser }) => {
+  const room = uniqueRoom('lg-toolarge');
+  const A = await openUser(browser, room, 'alice');
+  const B = await openUser(browser, room, 'bob');
+  const sid = await A.frame.evaluate(() => window.__collab.sid);
+  await inGraph(A, (ui, graph) => graph.insertVertex(graph.getDefaultParent(), 'huge', 'x'.repeat(9 * 1024 * 1024), 0, 0, 80, 40));
+  await expect(A.page.locator('#toasts .toast.warn')).toContainText('大きすぎて共有できない', { timeout: 15_000 });
+  await expect.poll(() => inGraph(A, (ui, graph) => graph.model.getCell('huge') == null)).toBe(true);
+  await new Promise(r => setTimeout(r, 2000)); // a closed connection would show by now
+  const after = await A.frame.evaluate(() => ({ sid: window.__collab.sid, state: window.__collab.state, pending: window.__collab.pending, tooLarge: window.__collab.tooLarge }));
+  expect(after).toEqual({ sid, state: 'online', pending: 0, tooLarge: 1 });
+  // later edits are shared as before
+  await insertVertex(A, 'small', 10, 10);
+  await expectConverged([A, B]);
+  expect(await inGraph(B, (ui, graph) => graph.model.getCell('huge') == null)).toBe(true);
+  await closeAll([A, B]);
+});

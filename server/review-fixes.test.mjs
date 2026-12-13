@@ -270,3 +270,79 @@ test('F5/F6: a file that needs too much memory ends its own process, not the ser
   assert.ok(Date.now() - t < 30_000, `took ${Date.now() - t} ms`); // memory, not the 60 s time limit
   assert.equal((await sandbox.pdfText(pdfWith('BT ET'))).total, 1); // the next job runs
 });
+
+// ---------- R14: the op log after a stop between save and compaction, gaps, a failed write ----------
+import { OpLog } from './persist.mjs';
+import { promises as fsp } from 'node:fs';
+
+async function logRoom(t, id = 'r14') {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'r14-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const storage = new FileStorage(path.join(dir, 'rooms')), oplog = new OpLog(dir);
+  const open = async () => {
+    const room = new Room(id, { storage, oplog });
+    await room.ready;
+    room.join('ed', { readyState: 1, send() {}, close() {} }, 'ed', null, false);
+    return room;
+  };
+  return { storage, oplog, open, settle: () => oplog.chains.get(id) };
+}
+
+test('R14: ops already in the saved diagram are not applied again after a stop before compaction', async t => {
+  const { oplog, open, settle } = await logRoom(t);
+  const room = await open();
+  for (let i = 1; i <= 3; i++) room.op('ed', { id: 'o' + i, diff: { n: i } });
+  await settle();
+  room.snapshot = { xml: XML(10), seq: 3 };
+  oplog.compact = async () => { throw new Error('stopped'); }; // the server stops here
+  await room.flush();
+  clearTimeout(room.saveTimer);
+  delete oplog.compact;
+  const again = await open();
+  assert.equal(again.snapshot.xml, XML(10));
+  assert.equal(again.ops.length, 0, 'ops 1-3 are in the snapshot');
+  assert.equal(again.seq, 3);
+});
+
+test('R14: a save that did not happen keeps the ops (the hash does not match)', async t => {
+  const { storage, open, settle } = await logRoom(t);
+  const room = await open();
+  for (let i = 1; i <= 3; i++) room.op('ed', { id: 'o' + i, diff: { n: i } });
+  await settle();
+  room.snapshot = { xml: XML(10), seq: 3 };
+  storage.save = async () => { throw new Error('S3 503'); };
+  await room.flush();
+  clearTimeout(room.saveTimer);
+  delete storage.save;
+  const again = await open();
+  assert.deepEqual(again.ops.map(o => o.seq), [1, 2, 3]);
+});
+
+test('R14: ops after a gap in the log are not applied', async t => {
+  const { oplog, open } = await logRoom(t);
+  await fsp.mkdir(oplog.dir, { recursive: true });
+  const line = s => JSON.stringify({ t: 'op', seq: s, id: 'o' + s, diff: { n: s }, from: 'x' });
+  await fsp.writeFile(oplog.file('r14'), [JSON.stringify({ snapshotSeq: 0 }), line(1), line(2), line(4), line(5)].join('\n') + '\n');
+  const room = await open();
+  assert.deepEqual(room.ops.map(o => o.seq), [1, 2]);
+  assert.equal(room.seq, 2);
+});
+
+test('R14: after a failed write the log is written anew from memory', async t => {
+  const { oplog, open, settle } = await logRoom(t);
+  const room = await open();
+  const append = oplog.append.bind(oplog);
+  let fail = true;
+  oplog.append = (id, op) => (op.seq === 2 && fail ? (fail = false, Promise.reject(new Error('disk full'))) : append(id, op));
+  for (let i = 1; i <= 4; i++) {
+    room.op('ed', { id: 'o' + i, diff: { n: i } });
+    await settle();
+  }
+  assert.equal(room.oplogBroken, true);
+  await room.flush();
+  assert.equal(room.oplogBroken, false);
+  room.op('ed', { id: 'o5', diff: { n: 5 } });
+  await settle();
+  const again = await open();
+  assert.deepEqual(again.ops.map(o => o.seq), [1, 2, 3, 4, 5]);
+});

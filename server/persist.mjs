@@ -4,7 +4,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { assertRoomId, LocalBlobs } from './storage.mjs';
-import { storedOp } from './rooms.mjs';
+import { storedOp, digest } from './rooms.mjs';
 
 // ---------- op log ----------
 // Every sequenced op is appended to data/oplog/<room>.jsonl right when it is
@@ -38,16 +38,27 @@ export class OpLog {
       if (e.code === 'ENOENT') return null;
       throw e;
     }
-    let snapshotSeq = 0;
+    let snapshotSeq = 0, saving = null;
     const ops = [];
     for (const line of text.split('\n')) {
       if (!line) continue;
       let rec;
       try { rec = JSON.parse(line); } catch { break; } // torn last line after a crash
       if (Number.isInteger(rec.snapshotSeq)) snapshotSeq = rec.snapshotSeq;
+      else if (Number.isInteger(rec.saving) && typeof rec.sha === 'string') saving = { seq: rec.saving, sha: rec.sha };
       else if (Number.isInteger(rec.seq) && rec.seq > (ops.length ? ops[ops.length - 1].seq : snapshotSeq)) ops.push(storedOp(rec, line));
     }
-    return { snapshotSeq, ops };
+    return { snapshotSeq, ops, saving: saving && saving.seq > snapshotSeq ? saving : null };
+  }
+
+  // Written just before the snapshot at seq is saved: if the server stops
+  // between that save and compact(), the next load sees by the stored
+  // diagram's hash that the ops up to seq are already in it.
+  markSaving(id, seq, xml) {
+    return this.queue(id, async () => {
+      await fs.mkdir(this.dir, { recursive: true });
+      await fs.appendFile(this.file(id), JSON.stringify({ saving: seq, sha: digest(xml) }) + '\n');
+    });
   }
 
   append(id, op) {
