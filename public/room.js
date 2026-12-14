@@ -12,7 +12,10 @@
     offline: 'オフライン', reconnecting: '再接続中', idle: '休止中（操作すると再接続）',
     unauthorized: 'ログインの有効期限が切れました。ページを再読み込みしてください',
     forbidden: 'このリンクでは開けません',
-    outdated: 'draw.io が更新されました。ページを再読み込みしてください' };
+    outdated: 'draw.io が更新されました。ページを再読み込みしてください',
+    denied: 'この部屋は開けません',
+    expired: 'このリンクの有効期限が切れました。新しいリンクを受け取ってください',
+    revoked: 'このリンクは無効になりました。新しいリンクを受け取ってください' };
   const setState = s => { $('state').dataset.s = s; $('state').textContent = LABELS[s] || s; };
 
   $('room').textContent = 'ルーム: ' + room;
@@ -37,7 +40,10 @@
   try {
     const r = await fetch(`/api/rooms/${room}/access?${q()}`, { cache: 'no-store' });
     if (r.status === 401) return setState('unauthorized');
-    if (r.status === 403) return setState('forbidden');
+    if (r.status === 403) {
+      const e = await r.json().catch(() => ({}));
+      return setState(e.error === 'expired' || e.error === 'revoked' ? e.error : 'forbidden');
+    }
     accessInfo = await r.json();
   } catch {
     accessInfo = { role: params.get('view') === '1' ? 'view' : 'edit', links: null };
@@ -74,6 +80,7 @@
       mySid = msg.sid;
       following = msg.following;
       if (msg.links) { links = msg.links; $('share').hidden = false; }
+      if (msg.state === 'online' && $('state').dataset.s !== 'online') resendReports();
       setState(msg.state);
       renderPeers(msg.peers || []);
     } else if (msg.collab === 'notice') {
@@ -146,7 +153,8 @@
   }
 
   // ---------- share ----------
-  $('share').onclick = () => {
+  const fmtDay = new Intl.DateTimeFormat('ja-JP', { dateStyle: 'medium', timeStyle: 'short' });
+  function renderLinks() {
     const rows = [];
     const add = (label, path) => {
       const row = document.createElement('div');
@@ -171,6 +179,28 @@
     if (links.edit) add('編集できるリンク', links.edit);
     if (links.view) add('閲覧だけのリンク', links.view);
     $('shareLinks').replaceChildren(...rows);
+    $('shareExpires').textContent = links.expires ? fmtDay.format(new Date(links.expires)) + ' まで有効' : '期限なし';
+  }
+  // capability links: how long new links are valid, and revoking all of them
+  if (accessInfo.access === 'link') {
+    $('shareOptions').hidden = false;
+    $('revokeLinks').hidden = view;
+    $('shareDays').onchange = async () => {
+      const r = await fetch(`/api/rooms/${room}/access?${q({ days: $('shareDays').value })}`, { cache: 'no-store' });
+      if (r.ok) { links = (await r.json()).links; renderLinks(); }
+    };
+    $('revokeLinks').onclick = async () => {
+      if (!confirm('この部屋の今までのリンク（編集・閲覧とも）をすべて無効にします。部屋にいる全員が切断され、新しいリンクを受け取るまで入れなくなります。よろしいですか？')) return;
+      const r = await fetch(`/api/rooms/${room}/revoke?${q()}`, { method: 'POST' });
+      if (!r.ok) return toast('リンクを無効にできませんでした', [], 'warn', 8000);
+      // this page continues with the new edit link
+      const u = new URL((await r.json()).links.edit, location.origin);
+      if (name) u.searchParams.set('name', name);
+      location.replace(u.href);
+    };
+  }
+  $('share').onclick = () => {
+    renderLinks();
     $('shareHint').textContent = accessInfo.access === 'link'
       ? 'リンクを知っている人だけが開けます。閲覧リンクでは編集できません（サーバーが拒否します）。'
       : 'このサーバーは公開モードです。ルーム名を知っていれば誰でも編集できます（ACCESS_MODE=link で制限できます）。';
@@ -353,18 +383,19 @@
   const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n || 0);
   const money = usd => '約 $' + (usd < 0.01 ? usd.toFixed(4) : usd < 1 ? usd.toFixed(3) : usd.toFixed(2)) +
     (aiJpyPerUsd ? `（約 ${Math.max(1, Math.round(usd * aiJpyPerUsd)).toLocaleString('ja-JP')} 円）` : '');
-  function usageText(u, usd) {
+  function usageText(u, usd, estimated) {
     if (!u) return '';
     const cache = (u.cacheRead || 0) + (u.cacheWrite || 0);
-    return `トークン 入力 ${tok(u.input)}・出力 ${tok(u.output)}${cache ? `・キャッシュ ${tok(cache)}` : ''}` +
+    // estimated: a call cut off (stop, timeout) is billed although its usage never arrived
+    return `${estimated ? '（途中で止めた分を含む見積もり）' : ''}トークン 入力 ${tok(u.input)}・出力 ${tok(u.output)}${cache ? `・キャッシュ ${tok(cache)}` : ''}` +
       (typeof usd === 'number' ? `・${money(usd)}` : aiPriced ? '' : '（料金は不明）');
   }
-  function setUsage(r, u, usd) {
+  function setUsage(r, u, usd, estimated) {
     // nothing was used (for example refused before the model ran): show nothing
     if (!r || !r.el || !u || !((u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0))) return;
     r.usage = u;
     r.usd = typeof usd === 'number' ? usd : null;
-    r.el.querySelector('.ai-usage').textContent = usageText(u, r.usd);
+    r.el.querySelector('.ai-usage').textContent = usageText(u, r.usd, estimated);
     updateRoomUsage();
   }
   // the total of this room's runs in the chat
@@ -447,7 +478,7 @@
       return;
     }
     const r = runItem(e.run, null);
-    if (e.usage && (e.ev === 'proposal' || e.ev === 'answer' || e.ev === 'error')) setUsage(r, e.usage, e.usd);
+    if (e.usage && (e.ev === 'proposal' || e.ev === 'answer' || e.ev === 'error')) setUsage(r, e.usage, e.usd, e.estimated);
     if (e.ev === 'proposal') {
       setText(r, e.text || '');
       if (r.state !== 'applied' && r.state !== 'rejected') {
@@ -464,6 +495,8 @@
       const c = e.counts || {};
       let t = `${e.name} さんが適用しました（${countsText(c)}）`;
       if (c.kept) t += `。同時に編集された ${c.kept} 個は削除せずに残しました`;
+      if (c.rerouted) t += `。確認中に図形が動いたため、線 ${c.rerouted} 本を今の図に合わせて引き直しました`;
+      if (c.containers) t += `。中に他の人が足した・変えた図形があるため、コンテナ ${c.containers} 個は削除せずに残しました`;
       if (c.skipped) t += `。${c.skipped} 個は他の人が先に削除していたため反映されませんでした`;
       if (c.conflicts) t += `。確認中に他の人も変更していた ${c.conflicts} 個は、AI の変更を重ねました（色などのスタイルはキーごとに両方残ります）`;
       setStatus(r, t, 'ok');
@@ -482,14 +515,31 @@
     }
   }
 
+  // The decision on a proposal goes to everybody through the server (their
+  // outlines of the proposal end with it): sent again until the server has
+  // it, more slowly each time, and at once when the connection is back (R20).
+  const unreported = new Map(); // run -> { body, tries, timer }
   async function report(run, body) {
     const r = aiRuns.get(run);
     if (!r || !r.token) return;
-    try {
-      await fetch(`/api/rooms/${room}/ai/${run}?${q({ name })}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: r.token, ...body }) });
-    } catch { /* the chat just misses this entry */ }
+    unreported.set(run, { body, tries: 0, timer: null });
+    await sendReport(run);
   }
+  async function sendReport(run) {
+    const u = unreported.get(run), r = aiRuns.get(run);
+    if (!u || !r) return;
+    clearTimeout(u.timer);
+    let status = 0;
+    try {
+      status = (await fetch(`/api/rooms/${room}/ai/${run}?${q({ name })}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: r.token, ...u.body }) })).status;
+    } catch { /* offline */ }
+    // done, or refused for good (409: decided already, 403: not ours)
+    if (status && status < 500 && status !== 429) { unreported.delete(run); return; }
+    if (!u.tries++) toast('通信に失敗したため、提案を' + (u.body.action === 'applied' ? '適用した' : '取りやめた') + 'ことを他の人にまだ知らせられていません。送り直しています', [], 'warn', 8000);
+    u.timer = setTimeout(() => sendReport(run), Math.min(60_000, 1000 * 2 ** Math.min(u.tries, 6)));
+  }
+  const resendReports = () => { for (const run of unreported.keys()) sendReport(run); };
 
   async function applyProposal(run) {
     const r = aiRuns.get(run);
@@ -612,7 +662,9 @@
   };
 
   // ---------- facilitation (進行モード, ADR 0022) ----------
+  let aiSessionOpen = false;
   function renderSession(s) {
+    aiSessionOpen = !!(s && !s.finished);
     const box = $('aiSession');
     const editable = !view && !$('aiForm').hidden;
     $('aiFacilitate').hidden = !editable || !!(s && !s.finished);
@@ -649,7 +701,9 @@
     const goal = $('aiGoal').value.trim();
     if (!goal) { $('aiGoal').focus(); return; }
     if (aiCtrl || aiFilesBusy) return;
-    ask('進行をお願いします。目的：' + goal, aiFiles.slice(), { facilitate: { goal } }).then(() => { $('aiGoal').value = ''; });
+    // a session in progress would be replaced (its agenda, decisions and to-dos)
+    if (aiSessionOpen && !confirm('進行中のセッション（議題・決まったこと・宿題）を、新しい目的のセッションに置き換えます。よろしいですか？')) return;
+    ask('進行をお願いします。目的：' + goal, aiFiles.slice(), { facilitate: { goal, replace: aiSessionOpen } }).then(() => { $('aiGoal').value = ''; });
   };
   $('aiSessionEnd').onclick = async () => {
     if (!confirm('AI を使わずに進行を終えます。よろしいですか？')) return;
@@ -716,7 +770,8 @@
       });
       if (res.status === 409) {
         const b = await res.json().catch(() => ({}));
-        toast(b.by ? `${b.by} さんの AI 依頼が実行中です。終わってから送ってください` : 'AI が実行中です', [], 'warn');
+        if (b.error === 'session_open') toast('ほかの人が進行を始めていました。進行の内容を確かめてから、もう一度送ってください', [], 'warn', 10000);
+        else toast(b.by ? `${b.by} さんの AI 依頼が実行中です。終わってから送ってください` : 'AI が実行中です', [], 'warn');
         return;
       }
       if (res.status === 429) {
@@ -936,7 +991,7 @@
     if (!r.edges) toast(r.selection ? '選択に線がありません' : 'このページに線がありません');
     else toast(`${r.selection ? '選択した' : 'ページの'}線 ${r.routed} 本を引き直しました` +
       (r.limited ? `（図が大きいため ${r.limited} 本は引き直していません。線を選んで押すと、その線だけ引き直せます）`
-        : r.routed < r.edges ? `（曲線・図形につながっていない線など ${r.edges - r.routed} 本はそのまま）` : '') + '。Ctrl+Z で戻せます');
+        : r.routed < r.edges ? `（直線・曲線・図形につながっていない線など ${r.edges - r.routed} 本はそのまま。直線も直角に引き直すには、線を選んで押します）` : '') + '。Ctrl+Z で戻せます');
   };
   if (!view) $('openFile').hidden = false;
   $('openFile').onclick = () => $('openFileInput').click();

@@ -16,6 +16,8 @@ import { createAccess } from './access.mjs';
 import { validateMessage, RateLimiter } from './validate.mjs';
 import { createAi } from './ai/index.mjs';
 import { clientAddress, addressKey, Limits } from './ai/limits.mjs';
+import { StorageQuota, dirBytes } from './quota.mjs';
+import { verifyAlbJwt, albKeyFetcher } from './alb.mjs';
 import { catalogVersion } from './ai/shapes.mjs';
 import { setMockScript, mockLog } from './ai/mock.mjs';
 
@@ -62,7 +64,14 @@ const storage = await createStorage(process.env, DATA_DIR);
 const oplog = new OpLog(DATA_DIR);
 // versions next to the diagrams (S3 when STORAGE=s3, else DATA_DIR/history)
 const history = new History(DATA_DIR, process.env, storage.history || null);
-const access = await createAccess(process.env, DATA_DIR);
+// link generations (revoked links) are kept next to the versions
+const access = await createAccess(process.env, DATA_DIR, history.blobs);
+// new rooms stop when the stored rooms or bytes reach their limit (docs/adr/0006)
+const quota = new StorageQuota({ log, measure: async () => {
+  const s = await storage.usage();
+  return { rooms: s.rooms, bytes: s.bytes + await dirBytes(DATA_DIR) };
+} });
+await quota.start();
 const rooms = new Map();
 // AI chat (off unless AI_PROVIDER or ANTHROPIC_API_KEY is set, see docs/AI.md)
 const ai = await createAi(process.env, { dataDir: DATA_DIR, log, testHooks: TEST_HOOKS,
@@ -108,34 +117,10 @@ function dropLater(id, room) {
 const forLog = v => JSON.stringify(String(v ?? '').slice(0, 100));
 
 // ---------- identity ----------
-// Behind an AWS ALB with an "authenticate-cognito" (or OIDC) rule, the ALB adds
-// x-amzn-oidc-data: a JWT signed by the ALB (ES256, base64url with padding).
-// AWS: verify the signature and the signer (ALB ARN) before using any claim.
-const albKeys = new Map();
-const b64url = s => Buffer.from(s, 'base64url');
-async function albIdentity(req) {
-  const jwt = req.headers['x-amzn-oidc-data'];
-  if (!jwt) return null;
-  const [h, p, s] = String(jwt).split('.');
-  if (!h || !p || !s) return null;
-  const header = JSON.parse(b64url(h).toString());
-  if (header.alg !== 'ES256' || header.signer !== process.env.ALB_ARN) return null;
-  if (!/^[A-Za-z0-9-]{1,128}$/.test(String(header.kid))) return null;
-  let pem = albKeys.get(header.kid);
-  if (!pem) {
-    const res = await fetch(`https://public-keys.auth.elb.${process.env.AWS_REGION}.amazonaws.com/${header.kid}`);
-    if (!res.ok) return null;
-    pem = await res.text();
-    albKeys.set(header.kid, pem);
-  }
-  // the signature covers the header and payload exactly as received
-  const ok = crypto.verify('sha256', Buffer.from(h + '.' + p),
-    { key: pem, dsaEncoding: 'ieee-p1363' }, b64url(s));
-  if (!ok) return null;
-  const claims = JSON.parse(b64url(p).toString());
-  if (!claims.exp || claims.exp * 1000 < Date.now()) return null;
-  return { sub: claims.sub, name: claims.name || claims.email || claims.preferred_username || claims.sub };
-}
+// Behind an AWS ALB with an "authenticate-cognito" (or OIDC) rule: the signed
+// x-amzn-oidc-data header (server/alb.mjs).
+const albKeyOf = albKeyFetcher(process.env.AWS_REGION);
+const albIdentity = req => verifyAlbJwt(req.headers['x-amzn-oidc-data'], { arn: process.env.ALB_ARN, keyOf: albKeyOf });
 
 async function identify(req, url) {
   if (Date.now() < denyUntil) return null;
@@ -370,7 +355,7 @@ async function api(req, res, p, url) {
   const mai = /^\/api\/rooms\/([A-Za-z0-9_-]{1,64})\/ai(?:\/([A-Za-z0-9_-]{1,64}))?$/.exec(p);
   if (mai) {
     if (!ai.enabled) return json(res, 404, { error: 'AI is not enabled' });
-    const role = access.role(mai[1], url.searchParams);
+    const role = await access.role(mai[1], url.searchParams);
     if (!role) return json(res, 403, { error: 'forbidden' });
     // anyone in the room may read the chat
     if (mai[2] === 'chat' && req.method === 'GET') return json(res, 200, { entries: await ai.chat(mai[1]), session: await ai.session(mai[1]),
@@ -409,21 +394,41 @@ async function api(req, res, p, url) {
   if (p === '/api/rooms' && req.method === 'POST') {
     if (!sameOrigin(req)) return json(res, 403, { error: 'forbidden' });
     const room = crypto.randomBytes(9).toString('base64url');
-    return json(res, 200, { room, links: access.links(room, 'edit') });
+    return json(res, 200, { room, links: access.links(room, 'edit', access.expiry()) });
   }
 
   // /api/rooms/<room>/access -> the role of this link and the links it may share
   const ma = /^\/api\/rooms\/([A-Za-z0-9_-]{1,64})\/access$/.exec(p);
   if (ma) {
-    const role = access.role(ma[1], url.searchParams);
-    if (!role) return json(res, 403, { error: 'forbidden', access: access.mode });
-    return json(res, 200, { role, access: access.mode, links: access.links(ma[1], role) });
+    const g = await access.grant(ma[1], url.searchParams);
+    if (!g.role) return json(res, 403, { error: g.error === 'invalid' ? 'forbidden' : g.error, access: access.mode });
+    // days: links valid that long (never longer than the link they come from)
+    const exp = access.expiry(Number(url.searchParams.get('days')) || 0, g.exp);
+    return json(res, 200, { role: g.role, access: access.mode, links: access.links(ma[1], g.role, exp),
+      ...(g.exp ? { expires: new Date(g.exp * 1000).toISOString() } : {}), maxDays: access.maxDays, days: access.days });
+  }
+
+  // POST /api/rooms/<room>/revoke -> every link of the room handed out so far
+  // stops working (edit links only); everybody in the room is disconnected.
+  // Answers with the new links.
+  const mr = /^\/api\/rooms\/([A-Za-z0-9_-]{1,64})\/revoke$/.exec(p);
+  if (mr && req.method === 'POST') {
+    if (access.mode !== 'link') return json(res, 404, { error: 'not found' });
+    if (!sameOrigin(req)) return json(res, 403, { error: 'forbidden' });
+    const g = await access.grant(mr[1], url.searchParams);
+    if (g.role !== 'edit') return json(res, 403, { error: 'forbidden' });
+    await access.revoke(mr[1]);
+    log('links revoked', mr[1]);
+    const r = rooms.get(mr[1]);
+    if (r) for (const c of r.clients.values()) deny(c.ws, 'link revoked');
+    // (a time-limited link must not turn into one without a limit)
+    return json(res, 200, { links: access.links(mr[1], 'edit', access.expiry(0, g.exp)) });
   }
 
   // /api/rooms/<room>/history[/<version>]  (any member of the room)
   const m = /^\/api\/rooms\/([A-Za-z0-9_-]{1,64})\/history(?:\/([A-Za-z0-9_-]{1,200}))?$/.exec(p);
   if (m && req.method === 'GET') {
-    const role = access.role(m[1], url.searchParams);
+    const role = await access.role(m[1], url.searchParams);
     if (!role) return json(res, 403, { error: 'forbidden' });
     if (!m[2]) return json(res, 200, { versions: await history.list(m[1]) });
     const xml = await history.get(m[1], m[2]);
@@ -460,6 +465,13 @@ setInterval(() => { // forget addresses whose bucket is full again
   for (const [a, b] of connects) if (b.tokens + (now - b.last) / 1000 >= CONNECT_BURST) connects.delete(a);
 }, 60_000).unref();
 
+// tells the client why it may not stay (it does not reconnect), then closes
+function deny(ws, reason) {
+  if (ws.readyState !== 1) return;
+  ws.send(JSON.stringify({ t: 'denied', reason }));
+  ws.close(4003, reason);
+}
+
 function reject(socket, status, text) {
   socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
   socket.destroy();
@@ -490,12 +502,13 @@ async function upgrade(req, socket, head) {
   const id = await identify(req, url);
   if (!id) return reject(socket, 401, 'Unauthorized');
   // ACCESS_MODE=link: the key in the URL decides the role (edit / view).
-  const role = access.role(roomId, url.searchParams);
+  const grant = await access.grant(roomId, url.searchParams);
+  const role = grant.role;
   if (!role) return reject(socket, 403, 'Forbidden');
   if (socket.destroyed) return;
   // the person behind the connection (for the limits per person)
   const who = Limits.key({ ...id, ip: clientAddress(req, TRUST_PROXY) });
-  wss.handleUpgrade(req, socket, head, ws => onConnection(ws, roomId, id, url, role, who).catch(e => {
+  wss.handleUpgrade(req, socket, head, ws => onConnection(Object.assign(ws, { exp: grant.exp }), roomId, id, url, role, who).catch(e => {
     log('connection failed', roomId, e.message);
     try { ws.close(1011, 'server error'); } catch {}
   }));
@@ -546,6 +559,18 @@ async function onConnection(ws, roomId, id, url, role, who) {
     if (room.clients.size === 0) dropLater(roomId, room);
     return;
   }
+  // a room nothing is stored for yet: one more room on the disk
+  if (room.isNew && !room.opened) {
+    const why = quota.check(who);
+    if (why) {
+      deny(ws, why);
+      log('new room refused', roomId, why);
+      if (room.clients.size === 0) dropLater(roomId, room);
+      return;
+    }
+    room.opened = true;
+    quota.opened(who);
+  }
   const sid = crypto.randomUUID().slice(0, 8);
   const since = url.searchParams.has('since') ? Number(url.searchParams.get('since')) : null;
   if (room.join(sid, ws, id.name, since, viewer, who) === false) { // server busy
@@ -583,6 +608,8 @@ async function onConnection(ws, roomId, id, url, role, who) {
     switch (msg.t) {
       case 'op': room.op(sid, msg); break;
       case 'snapshot': room.snapshotFrom(sid, msg); break;
+      case 'snapshot-part': room.snapshotPart(sid, msg); break;
+      case 'resume': room.resume(sid); break;
       case 'check': room.check(sid, msg); break;
       case 'cursor':
         room.cursor(sid, msg.hide ? { hide: true } : { page: msg.page, x: msg.x, y: msg.y });
@@ -617,6 +644,8 @@ async function onConnection(ws, roomId, id, url, role, who) {
 setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws.isAlive) { ws.terminate(); continue; }
+    // the link it was opened with has expired
+    if (ws.exp && Date.now() / 1000 > ws.exp) { deny(ws, 'link expired'); continue; }
     // more than 1 MB queued and nothing of it read since the last round
     const queuedNow = ws.bufferedAmount;
     if (queuedNow > 1024 * 1024 && ws.lastQueued !== undefined && queuedNow >= ws.lastQueued) { ws.terminate(); continue; }
@@ -650,7 +679,7 @@ async function testHook(p, url, res, req) {
   } else if (p === '/__test/state') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify(room ? { seq: room.seq, snapshotSeq: room.snapshot.seq,
-      ops: room.ops.length, clients: room.clients.size, mismatches: room.mismatches || 0,
+      ops: room.ops.length, clients: room.clients.size, full: room.full, snapshotLength: room.snapshot.xml.length, mismatches: room.mismatches || 0,
       invalid: room.invalid || 0, drawio: DRAWIO_VERSION } : { drawio: DRAWIO_VERSION }));
   } else if (p === '/__test/rooms') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -658,6 +687,17 @@ async function testHook(p, url, res, req) {
   } else if (p === '/__test/nosnap') {
     // ignore snapshot uploads of a room (to test joining before any snapshot)
     getRoom(url.searchParams.get('room')).noSnapshots = url.searchParams.get('on') !== '0';
+  } else if (p === '/__test/stall-saves') {
+    stallSaves = true;
+  } else if (p === '/__test/quota') {
+    // measure the storage now; or set a limit (rooms, bytes, perHour)
+    for (const k of ['maxRooms', 'maxBytes', 'perHour']) if (url.searchParams.has(k)) quota[k] = Number(url.searchParams.get(k));
+    if (url.searchParams.has('reset')) quota.byWho.clear();
+    return quota.refresh().then(() => { res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ rooms: quota.rooms, bytes: quota.bytes, made: quota.made })); });
+  } else if (p === '/__test/unsaved') {
+    // the room's limit of unsaved edits, in bytes (read-only room, R18)
+    getRoom(url.searchParams.get('room')).maxWaiting = Number(url.searchParams.get('bytes'));
   } else if (p === '/__test/deny') {
     // authentication fails for ms (an expired login session)
     denyUntil = Date.now() + Number(url.searchParams.get('ms') || 0);
@@ -676,9 +716,26 @@ async function testHook(p, url, res, req) {
   res.writeHead(200); res.end('ok');
 }
 
+// Saves every room, within SHUTDOWN_TIMEOUT_SEC (default 20: ECS gives a task
+// 30 s after SIGTERM). A storage that hangs must not keep the process alive.
+let stopping = false;
+let stallSaves = false; // test hook: saving never ends
 async function shutdown() {
+  if (stopping) return;
+  stopping = true;
   log('shutting down');
-  await Promise.all([...rooms.values()].map(r => r.flush({ final: true })));
+  server.close();
+  const limit = Number(process.env.SHUTDOWN_TIMEOUT_SEC ?? 20) * 1000;
+  let timer;
+  // (the timer keeps the process alive: a save that hangs must not end it quietly with 0)
+  const timedOut = new Promise(r => { timer = setTimeout(() => r(true), limit); });
+  const flushes = stallSaves ? [new Promise(() => {})] : [...rooms.values()].map(r => r.flush({ final: true }));
+  const saved = Promise.allSettled(flushes).then(() => false);
+  if (await Promise.race([saved, timedOut])) {
+    log('shutdown: saving took longer than ' + limit / 1000 + ' s, stopping anyway (unsaved edits are in the op log)');
+    process.exit(1);
+  }
+  clearTimeout(timer);
   process.exit(0);
 }
 process.on('SIGINT', shutdown);

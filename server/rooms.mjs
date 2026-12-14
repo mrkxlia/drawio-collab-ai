@@ -16,7 +16,7 @@ const OP_TAIL = 500;          // ops kept for reconnect catch-up
 const TAIL_BYTES = 16 * 1024 * 1024; // ... and at most this much of them
 // Edits waiting for a snapshot. Clients send one every few edits; a connection
 // that only piles up edits is closed before it fills the memory and the disk.
-const MAX_WAITING_BYTES = 100 * 1024 * 1024;
+const MAX_WAITING_BYTES = Number(process.env.MAX_UNSAVED_PER_ROOM_MB || 100) * 1024 * 1024;
 // ... and all rooms of the process together, and what one person (address or
 // login) has sent in all rooms: one person alone cannot fill the process's
 // share and block the edits of everybody else. Counted as the memory the
@@ -27,9 +27,15 @@ const MAX_USER_WAITING = Number(process.env.MAX_UNSAVED_PER_USER_MB || 128) * MB
 // A client that does not read its socket: data queued for it beyond this ends
 // the connection. When all queues together are full, a large welcome first
 // cuts off the sockets with the most queued (clients that do not read).
+// Diagram size: a snapshot larger than one message is sent in parts
+// (snapshot-part) and put together here, up to this size.
+export const MAX_DIAGRAM = Number(process.env.MAX_DIAGRAM_MB || 64) * MB;
+const PART_TIMEOUT_MS = 60 * 1000;   // a snapshot in parts that stops coming is dropped
+// (plus the welcome it got: that holds the whole diagram, which can be larger)
 const MAX_BUFFERED = 32 * MB;
 const MAX_QUEUED_ALL = Number(process.env.MAX_QUEUED_MB || 512) * MB;
-// Snapshots of all rooms in memory (up to 8 MB each, and a copy for joins)
+// Snapshots of all rooms in memory (up to MAX_DIAGRAM each, a copy for
+// joins, and snapshots being put together from parts)
 const MAX_SNAPSHOTS = Number(process.env.MAX_SNAPSHOTS_MB || 1024) * MB;
 const RECENT_IDS = 2000;      // op ids remembered for de-duplication
 const CURSOR_BATCH_MS = 50;   // cursor positions are sent in batches
@@ -105,9 +111,15 @@ export function storedOp(o, text) {
 
 export class Room {
   constructor(id, { storage, oplog = null, history = null, access = null, log = () => {}, maxMessage = 8 * 1024 * 1024,
-    maxClients = 50, maxPerUser = 0, editorSlots = 10 } = {}) {
+    maxClients = 50, maxPerUser = 0, editorSlots = 10, maxDiagram = MAX_DIAGRAM } = {}) {
     this.id = id;
     this.maxMessage = maxMessage; // largest message a client may send (told in the welcome)
+    this.maxDiagram = maxDiagram; // largest snapshot, sent in parts (told in the welcome)
+    this.parts = null;          // a snapshot coming in parts: { sid, seq, label, chunks, bytes, at }
+    // Too many unsaved edits (the diagram cannot be saved): edits are refused
+    // until a snapshot is saved, the clients show the room as read-only.
+    this.full = false;
+    this.maxWaiting = MAX_WAITING_BYTES;
     // connections: in all, from one person, and kept free for editors (a view
     // link must not be able to lock the editors out)
     this.limits = { clients: maxClients, perUser: maxPerUser, editorSlots: Math.min(editorSlots, maxClients) };
@@ -123,6 +135,8 @@ export class Room {
     this.ops = [];              // { seq, id, from, raw } (storedOp)
     this.sizes = new Map();     // seq -> { bytes, who } of the op
     this.opBytes = 0;           // all of this.ops
+    this.tailBytes = 0;         // ... of them those already in the snapshot (kept for catch-up)
+    this.tailOf = 0;            // the snapshot seq tailBytes was counted for
     this.recentIds = new Map(); // op id -> seq
     this.checks = new Map();    // seq -> { h, sid } reported first
     this.colorIdx = 0;
@@ -146,6 +160,8 @@ export class Room {
       throw e;
     }
     if (xml) this.setSnapshot({ xml, seq: 0 });
+    // nothing stored yet: opening it makes a new room (server.mjs: StorageQuota)
+    this.isNew = !xml;
     // Ops that were confirmed after the last saved snapshot (crash recovery).
     try {
       const saved = this.oplog && await this.oplog.load(this.id);
@@ -167,6 +183,7 @@ export class Room {
         this.ops = saved.ops;
         this.seq = saved.ops.length ? saved.ops[saved.ops.length - 1].seq : saved.snapshotSeq;
         for (const o of saved.ops) { this.recentIds.set(o.id, o.seq); this.count(o.seq, memSize(o.raw), ''); }
+        if (saved.ops.length) this.isNew = false;
         if (saved.ops.length) this.log('recovered', this.id, saved.ops.length + ' ops after seq ' + saved.snapshotSeq);
       }
     } catch (e) {
@@ -194,6 +211,7 @@ export class Room {
     totals.snapshots -= this.snapBytes;
     this.snapBytes = 0;
     this.snapshotJson = null;
+    this.dropParts();
   }
 
   // nobody is in the room or on the way in, and everything is saved: it can
@@ -236,7 +254,9 @@ export class Room {
     this.clients.set(sid, { ws, name, color, viewer, who });
     const role = viewer ? 'view' : 'edit';
     const common = { t: 'welcome', sid, color, seq: this.seq, role, limit: this.maxMessage,
-      links: this.access ? this.access.links(this.id, role) : null, peers: this.peers() };
+      diagramLimit: this.maxDiagram, ...(this.full ? { full: true } : {}),
+      // links it may hand out: valid no longer than its own
+      links: this.access ? this.access.links(this.id, role, this.access.expiry(0, ws.exp || 0)) : null, peers: this.peers() };
 
     // Catch-up path: the client only missed a few ops.
     const first = this.ops.length ? this.ops[0].seq : this.seq + 1;
@@ -261,6 +281,7 @@ export class Room {
       ws.close(1013, 'server busy');
       return false;
     }
+    ws.allowance = welcome.length > MB ? Buffer.byteLength(welcome) : welcome.length;
     sendText(ws, welcome);
     this.broadcast({ t: 'peers', peers: this.peers() }, sid);
     return true;
@@ -269,6 +290,7 @@ export class Room {
   leave(sid) {
     if (!this.clients.delete(sid)) return;
     if (this.cursorQueue) this.cursorQueue.delete(sid);
+    if (this.parts?.sid === sid) this.dropParts();
     // the copy for joins is made again by the next one
     if (!this.clients.size && this.snapshotJson) { this.snapshotJson = null; this.resizeSnapshot(); }
     this.broadcast({ t: 'leave', sid });
@@ -297,7 +319,21 @@ export class Room {
     // what it takes in memory (the stored text can be longer than what was
     // received: numbers like 1e20 are written out)
     const bytes = memSize(op.raw);
-    if (this.opBytes + bytes > MAX_WAITING_BYTES || totals.waiting + bytes > MAX_ALL_WAITING ||
+    // The room is full: the edit is refused, the connection stays (and so do
+    // the edits it already has in flight: refused until it says it has
+    // dropped them). Everybody is told the room is read-only for now.
+    if (c.blocked || this.full || this.opBytes - this.tailBytes + bytes > this.maxWaiting) {
+      const wasBlocked = c.blocked;
+      c.blocked = true;
+      this.send(c.ws, { t: 'refused', id: msg.id });
+      if (!this.full && !wasBlocked) {
+        this.full = true;
+        this.log('room full: edits refused until saved', this.id, sid);
+        this.broadcast({ t: 'full', on: true });
+      }
+      return;
+    }
+    if (totals.waiting + bytes > MAX_ALL_WAITING ||
         (totals.byWho.get(c.who) || 0) + bytes > MAX_USER_WAITING) {
       this.log('too many unsaved edits', this.id, sid);
       c.ws.close(1008, 'too many unsaved edits');
@@ -332,6 +368,10 @@ export class Room {
     if (!Number.isInteger(msg.seq) || msg.seq > this.seq || msg.seq < 0) return;
     if (msg.label != null) return this.saveVersion(c, msg);
     if (this.noSnapshots || msg.seq <= this.snapshot.seq) return;
+    if (memSize(msg.xml) > this.maxDiagram) {
+      this.log('snapshot refused: diagram too large', this.id, sid);
+      return;
+    }
     // all snapshots together are limited: rooms nobody is in make way first
     const grow = memSize(msg.xml) - this.snapBytes;
     if (grow > 0 && totals.snapshots + grow > MAX_SNAPSHOTS) {
@@ -344,6 +384,57 @@ export class Room {
     this.setSnapshot({ xml: msg.xml, seq: msg.seq });
     this.trim();
     this.scheduleSave();
+  }
+
+  // A part of a snapshot larger than one message. Parts come in order from
+  // one connection; one snapshot per room is put together at a time.
+  snapshotPart(sid, msg) {
+    const c = this.clients.get(sid);
+    if (!c || c.viewer) return;
+    const now = Date.now();
+    let p = this.parts;
+    if (msg.i === 0) {
+      if (p && p.sid !== sid && now - p.at < PART_TIMEOUT_MS) return;
+      this.dropParts();
+      p = this.parts = { sid, seq: msg.seq, label: msg.label, chunks: [], bytes: 0, at: now };
+    } else if (!p || p.sid !== sid || p.seq !== msg.seq || p.chunks.length !== msg.i) {
+      if (p?.sid === sid) this.dropParts();
+      return;
+    }
+    const bytes = memSize(msg.data);
+    if (p.bytes + bytes > this.maxDiagram) {
+      this.log('snapshot refused: diagram too large', this.id, sid);
+      this.dropParts();
+      return;
+    }
+    if (totals.snapshots + bytes > MAX_SNAPSHOTS) {
+      totals.evict(totals.snapshots + bytes - MAX_SNAPSHOTS);
+      if (totals.snapshots + bytes > MAX_SNAPSHOTS) {
+        this.log('snapshot refused: memory full', this.id, sid);
+        this.dropParts();
+        return;
+      }
+    }
+    p.chunks.push(msg.data);
+    p.bytes += bytes;
+    totals.snapshots += bytes;
+    p.at = now;
+    if (!msg.last) return;
+    const xml = p.chunks.join('');
+    this.dropParts();
+    this.snapshotFrom(sid, { xml, seq: p.seq, ...(p.label != null ? { label: p.label } : {}) });
+  }
+
+  dropParts() {
+    if (!this.parts) return;
+    totals.snapshots -= this.parts.bytes;
+    this.parts = null;
+  }
+
+  // the client has dropped its refused edits: its next ones are its own again
+  resume(sid) {
+    const c = this.clients.get(sid);
+    if (c) c.blocked = false;
   }
 
   // Named version ("save version as..."): kept in the history for good.
@@ -419,6 +510,23 @@ export class Room {
       i++;
     }
     if (i) this.ops.splice(0, i);
+    // what of the kept ops is already in the snapshot (at most the tail)
+    if (i || this.tailOf !== this.snapshot.seq) {
+      this.tailOf = this.snapshot.seq;
+      let t = 0;
+      for (const o of this.ops) {
+        if (o.seq > this.snapshot.seq) break;
+        t += this.sizes.get(o.seq)?.bytes || 0;
+      }
+      this.tailBytes = t;
+    }
+    // saved: edits are taken again (with room to spare, so that it does not
+    // switch back and forth)
+    if (this.full && this.opBytes - this.tailBytes < this.maxWaiting * 0.9) {
+      this.full = false;
+      this.log('room full: edits taken again', this.id);
+      this.broadcast({ t: 'full', on: false });
+    }
   }
 
   // Throttled, not debounced: during continuous editing the snapshot is still
@@ -518,6 +626,6 @@ export class Room {
 // A client that stopped reading is cut off instead of growing the server's memory.
 function sendText(ws, data) {
   if (ws.readyState !== 1) return;
-  if (ws.bufferedAmount > MAX_BUFFERED) { ws.terminate(); return; }
+  if (ws.bufferedAmount > MAX_BUFFERED + (ws.allowance || 0)) { ws.terminate(); return; }
   ws.send(data);
 }

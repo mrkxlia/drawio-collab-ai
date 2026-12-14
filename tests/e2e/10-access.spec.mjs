@@ -98,3 +98,63 @@ test('WebSocket and API refuse requests without a valid key; room creation needs
   expect((await request.post(BASE + '/api/rooms', { headers: { Origin: 'http://evil.example' } })).status()).toBe(403);
   expect((await request.post(BASE + '/api/rooms')).status()).toBe(403);
 });
+
+// REVIEW.md B10 (2026-12-14): links with an expiry, and revoking every link
+// of a room (docs/adr/0007 addendum).
+test('links can be given an expiry; revoking ends every link and disconnects the room', async ({ browser, request }) => {
+  const { links } = await createRoom(request);
+  const A = await openUrl(browser, BASE + links.edit, 'alice');
+  const V = await openUrl(browser, BASE + links.view, 'viewer');
+  // a link valid for 1 day
+  await A.page.getByRole('button', { name: '共有' }).click();
+  await expect(A.page.locator('#shareExpires')).toHaveText('期限なし');
+  await A.page.locator('#shareDays').selectOption('1');
+  await expect(A.page.locator('#shareExpires')).toContainText('まで有効');
+  const dayLink = await A.page.locator('#shareLinks input').nth(0).inputValue();
+  expect(new URL(dayLink).searchParams.get('k')).toMatch(/^[0-9a-z]+\.0\./);
+  await A.page.getByRole('button', { name: '閉じる' }).click();
+  const B = await openUrl(browser, dayLink, 'bob');
+  await insertVertex(B, 'from bob', 40, 40);
+  await expectConverged([A, B, V]);
+  // a viewer cannot revoke
+  await V.page.getByRole('button', { name: '共有' }).click();
+  await expect(V.page.locator('#revokeLinks')).toBeHidden();
+  expect((await request.post(`${BASE}/api/rooms/${new URL(dayLink).pathname.split('/').pop()}/revoke?k=${new URL(BASE + links.view).searchParams.get('k')}`,
+    { headers: { Origin: BASE } })).status()).toBe(403);
+  // the editor revokes: everybody else is told and stays out, the editor goes on with a new link
+  await A.page.getByRole('button', { name: '共有' }).click();
+  A.page.once('dialog', d => d.accept());
+  await A.page.locator('#revokeLinks').click();
+  await A.page.waitForURL(u => u.searchParams.get('k') && u.searchParams.get('k') !== new URL(BASE + links.edit).searchParams.get('k'));
+  const frame = await (await A.page.waitForSelector('iframe#editor')).contentFrame();
+  await frame.waitForFunction(() => window.__collab && window.__collab.state === 'online', null, { timeout: 60_000 });
+  for (const u of [B, V]) {
+    await expect.poll(() => u.frame.evaluate(() => window.__collab.state)).toBe('denied');
+    await expect(u.page.locator('#toasts .toast.warn')).toContainText('リンクは無効');
+  }
+  // the old links do not open any more, the new one does
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+  for (const old of [links.edit, links.view]) {
+    await p.goto(BASE + old + '&name=old');
+    await expect(p.locator('#state')).toHaveAttribute('data-s', 'revoked');
+  }
+  await ctx.close();
+  const C = await openUrl(browser, A.page.url(), 'carol');
+  await insertVertex(C, 'after revoke', 200, 40);
+  await expect.poll(() => cellCount(C)).toBe(2);
+  // whoever came in with a 1-day link and revokes gets new links that end no
+  // later than theirs (not links without an expiry)
+  const room = new URL(A.page.url()).pathname.split('/').pop();
+  const k = new URL(A.page.url()).searchParams.get('k');
+  const day = await (await request.get(`${BASE}/api/rooms/${room}/access?k=${encodeURIComponent(k)}&days=1`)).json();
+  const dayKey = new URL(BASE + day.links.edit).searchParams.get('k');
+  const exp36 = key => parseInt(key.split('.')[0], 36);
+  const rv = await request.post(`${BASE}/api/rooms/${room}/revoke?k=${encodeURIComponent(dayKey)}`, { headers: { Origin: BASE } });
+  expect(rv.status()).toBe(200);
+  const newKey = new URL(BASE + (await rv.json()).links.edit).searchParams.get('k');
+  expect(newKey).toMatch(/^[0-9a-z]+\.\d+\./);
+  expect(exp36(newKey)).toBeGreaterThan(0);
+  expect(exp36(newKey)).toBeLessThanOrEqual(exp36(dayKey));
+  await closeAll([A, B, V, C]);
+});

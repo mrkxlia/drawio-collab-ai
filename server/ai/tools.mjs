@@ -14,7 +14,11 @@ export const BAD_URL = /(?:javascript|vbscript|data)\s*:/i;
 // catalog (draw.io's own img/lib folder), never written by the model.
 const FORBIDDEN_KEYS = new Set(['link', 'linkTarget', 'editableCssRules', 'imageBackground', 'fillImage']);
 const LIB_IMAGE = /^img\/lib\/[A-Za-z0-9_/.-]+\.svg$/;
-const LABEL_BAD = /<\s*(?:script|iframe|object|embed|foreignObject|svg|img|style|link|meta)\b|\bon[a-z]+\s*=|javascript:|vbscript:|data:text\/html|srcdoc/i;
+// Labels are plain text (the browser escapes them for HTML labels). Refused:
+// a tag with attributes, a closing tag, a comment, and elements that load or
+// run something or link away. A bare word in angle brackets ("List<String>")
+// is fine.
+const LABEL_BAD = /<\s*[a-z][\w:-]*\s+[^<>]*[=/]|<\s*\/\s*[a-z]|<!--|<!\[CDATA\[|<\s*(?:script|iframe|frame|object|embed|foreignObject|svg|math|img|image|video|audio|source|style|link|meta|base|a|form|input|button|textarea|template)\b|\bon[a-z]+\s*=|\bjavascript:|\bvbscript:|data:text\/html|srcdoc/i;
 
 export const TOOLS = [
   {

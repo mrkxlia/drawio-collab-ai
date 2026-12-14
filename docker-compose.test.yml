@@ -15,6 +15,7 @@ services:
       PORT: "8090"
       COLLAB_TEST_HOOKS: "1"
       CONNECT_BURST: "100000"
+      NEW_ROOMS_PER_HOUR: "0"
       MAX_CLIENTS_PER_ROOM: "20"
       HISTORY_INTERVAL_SEC: "1"
       AI_PROVIDER: mock
@@ -40,6 +41,7 @@ services:
       PORT: "8092"
       COLLAB_TEST_HOOKS: "1"
       CONNECT_BURST: "100000"
+      NEW_ROOMS_PER_HOUR: "0"
       ACCESS_MODE: link
       ROOM_SECRET: test-secret
       AI_PROVIDER: mock

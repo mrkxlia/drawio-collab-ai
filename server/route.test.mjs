@@ -107,3 +107,30 @@ test('route: a grid of icons with many edges', () => {
   assert.ok(p.length <= 2, p.join('; '));
   assert.ok(ms < 3000, `took ${ms} ms`);
 });
+
+// REVIEW.md R19 (2026-12-14): a turned shape covers its turned outline, and
+// the ports are given on the unturned shape (draw.io turns them with it).
+test('route: a turned shape is avoided as it is drawn; its ports are given unturned', () => {
+  const { rotatedBox } = R;
+  const unrotatePort = (...a) => JSON.parse(JSON.stringify(R.unrotatePort(...a))); // (objects of the script's own realm)
+  // a flat bar below the shapes, turned upright, stands between them
+  const bar = rotatedBox(box('bar', 150, 300, 300, 20), 90);
+  assert.deepEqual([bar.x, bar.y, bar.w, bar.h].map(v => Math.round(v)), [290, 160, 20, 300]);
+  const turned45 = rotatedBox(box('d', 0, 0, 100, 100), 45);
+  assert.ok(Math.abs(turned45.w - 141.42) < 0.01 && Math.abs(turned45.x + 20.71) < 0.01);
+  assert.equal(rotatedBox(box('n', 1, 2), 360).x, 1);
+  const boxes = [box('a', 100, 150), box('b', 500, 150), bar];
+  const edges = [{ id: 'e', source: 'a', target: 'b' }];
+  const res = route(boxes, edges);
+  assert.deepEqual(problems(boxes, edges, res), []);
+  // without the turn the bar would be flat below the line: the straight way would be taken
+  const flat = route([box('a', 100, 150), box('b', 500, 150), box('bar', 150, 300, 300, 20)], edges);
+  assert.ok(res.e.points.length > flat.e.points.length);
+  // ports: the top of the drawn shape is the left side of the shape turned by 90 degrees
+  assert.deepEqual(unrotatePort({ x: 0.5, y: 0 }, 90), { x: 0, y: 0.5 });
+  assert.deepEqual(unrotatePort({ x: 1, y: 0.25 }, 90), { x: 0.25, y: 0 });
+  assert.deepEqual(unrotatePort({ x: 0.5, y: 0 }, 180), { x: 0.5, y: 1 });
+  assert.deepEqual(unrotatePort({ x: 0.5, y: 0 }, -90), { x: 1, y: 0.5 });
+  assert.deepEqual(unrotatePort({ x: 0.3, y: 1 }, 0), { x: 0.3, y: 1 });
+  assert.equal(unrotatePort({ x: 0.5, y: 0 }, 45), null);
+});

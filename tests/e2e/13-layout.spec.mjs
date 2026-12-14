@@ -98,6 +98,46 @@ test('線を整える: lines go around shapes and apart, for everybody, undoable
   await closeAll([A, B]);
 });
 
+// REVIEW.md R19 (2026-12-14): a turned shape is avoided as it is drawn, and
+// a line to a shape turned by 90 degrees ends square on the side it was routed to.
+test('線を整える: turned shapes are avoided as drawn; lines end square on turned shapes', async ({ browser }) => {
+  const A = await openUser(browser, uniqueRoom('tidy-rot'), 'alice');
+  await inGraph(A, (ui, graph) => {
+    const p = graph.getDefaultParent(), m = graph.model;
+    const E = 'edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;';
+    m.beginUpdate();
+    try {
+      const a = graph.insertVertex(p, 'ra', 'A', 40, 200, 100, 60);
+      const b = graph.insertVertex(p, 'rb', 'B', 520, 200, 100, 60);
+      // a flat bar below the line, turned upright: it stands across the line
+      graph.insertVertex(p, 'bar', '', 180, 380, 300, 20, 'rotation=90;fillColor=#999999;');
+      // a target turned by 90 degrees
+      const t = graph.insertVertex(p, 'rt', 'T', 520, 420, 120, 40, 'rotation=90;');
+      graph.insertEdge(p, 'r1', '', a, b, E);
+      graph.insertEdge(p, 'r2', '', a, t, E);
+    } finally { m.endUpdate(); }
+  });
+  await A.page.click('#tidy');
+  await expect(A.page.locator('#toasts')).toContainText('ページの線 2 本を引き直しました');
+  const r = await inGraph(A, (ui, graph) => {
+    const view = graph.view, R = window.CollabRoute;
+    const drawn = id => { const c = graph.model.getCell(id), st = view.getState(c);
+      return R.rotatedBox({ x: st.x, y: st.y, w: st.width, h: st.height }, Number(graph.getCellStyle(c).rotation) || 0); };
+    const path = id => view.getState(graph.model.getCell(id)).absolutePoints.filter(Boolean).map(q => ({ x: q.x, y: q.y }));
+    const bar = drawn('bar'), t = drawn('rt'), p1 = path('r1'), p2 = path('r2');
+    const crosses = p1.some((q, i) => i + 1 < p1.length && R.segmentHitsBox(q, p1[i + 1], { x: bar.x + 1, y: bar.y + 1, w: bar.w - 2, h: bar.h - 2 }));
+    const end = p2[p2.length - 1], prev = p2[p2.length - 2];
+    const onSide = Math.abs(end.x - t.x) < 2 || Math.abs(end.x - t.x - t.w) < 2 || Math.abs(end.y - t.y) < 2 || Math.abs(end.y - t.y - t.h) < 2;
+    const square = Math.abs(end.x - prev.x) < 1 || Math.abs(end.y - prev.y) < 1;
+    return { crosses, onSide, square, style: graph.model.getCell('r2').style };
+  });
+  expect(r.crosses).toBe(false);
+  expect(r.onSide).toBe(true);
+  expect(r.square).toBe(true);
+  expect(A.errors).toEqual([]);
+  await closeAll([A]);
+});
+
 test('AI proposal: its edges are routed around the icons and apart', async ({ browser, request }) => {
   // icons in a row with the edge from the first to the last across the middle one, and a fan-out
   const E = 'edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;';
@@ -137,6 +177,72 @@ test('AI proposal: its edges are routed around the icons and apart', async ({ br
   if (process.env.E2E_SHOTS) await A.page.screenshot({ path: process.env.E2E_SHOTS + '/ai-route.png' });
   expect(A.errors).toEqual([]);
   await closeAll([A]);
+});
+
+// REVIEW.md (minor, 2026-12-14): on the whole page straight lines stay
+// straight (they may be so on purpose); chosen ones become orthogonal.
+test('線を整える: straight lines stay straight on the whole page, a chosen one is routed', async ({ browser }) => {
+  const A = await openUser(browser, uniqueRoom('tidy-straight'), 'alice');
+  await inGraph(A, (ui, graph) => {
+    const p = graph.getDefaultParent(), m = graph.model;
+    m.beginUpdate();
+    try {
+      const a = graph.insertVertex(p, 'sa', 'A', 40, 200, 100, 60);
+      const b = graph.insertVertex(p, 'sb', 'B', 520, 200, 100, 60);
+      graph.insertVertex(p, 'sx', 'X', 280, 200, 100, 60);
+      graph.insertEdge(p, 'straight', '', a, b, 'endArrow=block;html=1;');
+      graph.insertEdge(p, 'ortho', '', a, b, 'edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;');
+    } finally { m.endUpdate(); }
+  });
+  await A.page.click('#tidy');
+  await expect(A.page.locator('#toasts')).toContainText('直線も直角に引き直すには');
+  const styleOf = id => inGraph(A, (ui, graph, id) => graph.model.getCell(id).style, id);
+  expect(await styleOf('straight')).toBe('endArrow=block;html=1;');
+  await inGraph(A, (ui, graph) => graph.setSelectionCells([graph.model.getCell('straight')]));
+  await A.page.click('#tidy');
+  await expect(A.page.locator('#toasts')).toContainText('選択した線 1 本を引き直しました');
+  expect(await styleOf('straight')).toContain('edgeStyle=orthogonalEdgeStyle');
+  expect(A.errors).toEqual([]);
+  await closeAll([A]);
+});
+
+// REVIEW.md R21 (2026-12-14): a shape moved into the way while the proposal
+// waited: the proposal's lines are routed again when it is applied.
+test('AI proposal: lines are routed again on approval when shapes moved meanwhile; one undo', async ({ browser, request }) => {
+  const E = 'edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;';
+  const room = uniqueRoom('ai-reroute');
+  const A = await openUser(browser, room, 'alice');
+  const B = await openUser(browser, room, 'bob');
+  await inGraph(A, (ui, graph) => {
+    const p = graph.getDefaultParent();
+    graph.insertVertex(p, 'ma', 'A', 40, 200, 100, 60);
+    graph.insertVertex(p, 'mb', 'B', 560, 200, 100, 60);
+    graph.insertVertex(p, 'mx', 'X', 300, 420, 100, 60); // out of the way for now
+  });
+  await expectConverged([A, B]);
+  const r = await request.post(`${BASE}/__test/ai-script?name=reroute1`, { data: [
+    { tools: [{ name: 'edit_cells', input: { ops: [{ op: 'add', id: 'e1', type: 'edge', source: 'c1', target: 'c2', style: E }] } }] },
+    { text: '線を足します。' },
+  ] });
+  expect(r.ok()).toBeTruthy();
+  await A.page.click('#aiBtn');
+  await A.page.fill('#aiInput', '[[mock:reroute1]] A と B をつないで');
+  await A.page.press('#aiInput', 'Control+Enter');
+  const run = A.page.locator('#aiLog li.ai-run').last();
+  await expect(run.locator('.ai-actions button', { hasText: '適用する' })).toBeVisible({ timeout: 20_000 });
+  // meanwhile bob moves X into the straight way from A to B
+  await inGraph(B, (ui, graph) => graph.moveCells([graph.model.getCell('mx')], 0, -220));
+  await expectConverged([A, B]);
+  await run.locator('.ai-actions button', { hasText: '適用する' }).click();
+  await expect(run.locator('.ai-status')).toContainText('線 1 本を今の図に合わせて引き直しました');
+  expect(await drawnProblems(A)).toEqual({ problems: [], edges: 1 });
+  await expectConverged([A, B]);
+  expect(await drawnProblems(B)).toEqual({ problems: [], edges: 1 });
+  // the proposal and its new route are one undo step
+  await inGraph(A, (ui) => ui.actions.get('undo').funct());
+  expect(await inGraph(A, (ui, graph) => graph.model.getChildren(graph.getDefaultParent()).filter(c => c.edge).length)).toBe(0);
+  expect(A.errors).toEqual([]);
+  await closeAll([A, B]);
 });
 
 test('layout check: overlapping shapes go back to the model once, the fixed proposal comes out', async ({ browser, request }) => {

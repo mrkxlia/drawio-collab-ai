@@ -369,6 +369,31 @@
     return false;
   }
 
-  var api = { route: route, segmentHitsBox: segmentHitsBox, segmentsOverlap: segmentsOverlap, MARGIN: MARGIN };
+  // ---------- rotated shapes (REVIEW.md R19) ----------
+  // draw.io turns a shape about its center, clockwise by `rotation` degrees;
+  // its geometry stays the unturned one. What it covers on the page:
+  function rotatedBox(b, rotation) {
+    var r = ((Number(rotation) || 0) % 360 + 360) % 360;
+    if (!r) return b;
+    var a = r * Math.PI / 180, c = Math.abs(Math.cos(a)), s = Math.abs(Math.sin(a));
+    var w = b.w * c + b.h * s, h = b.w * s + b.h * c;
+    var out = {};
+    for (var k in b) out[k] = b[k];
+    out.x = b.x + b.w / 2 - w / 2; out.y = b.y + b.h / 2 - h / 2; out.w = w; out.h = h;
+    return out;
+  }
+  // A port on the covered box (fractions) as draw.io's exitX / exitY, which
+  // are taken on the unturned shape and then turned with it. Only for turns
+  // by a multiple of 90 degrees (null otherwise: the port is not on the shape).
+  function unrotatePort(p, rotation) {
+    var r = ((Number(rotation) || 0) % 360 + 360) % 360;
+    if (r % 90) return null;
+    var x = p.x, y = p.y;
+    for (var k = 0; k < r / 90; k++) { var t = x; x = y; y = 1 - t; } // undo a quarter turn
+    return { x: Math.round(x * 1e4) / 1e4, y: Math.round(y * 1e4) / 1e4 };
+  }
+
+  var api = { route: route, segmentHitsBox: segmentHitsBox, segmentsOverlap: segmentsOverlap, MARGIN: MARGIN,
+    rotatedBox: rotatedBox, unrotatePort: unrotatePort };
   root.CollabRoute = api;
 })(typeof window !== 'undefined' ? window : globalThis);

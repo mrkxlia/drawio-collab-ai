@@ -7,6 +7,7 @@
 //
 // The provider, the system prompt, the tools, the model and its limits are
 // fixed here; the browser only sends the request text and the diagram.
+import { ChatFiles, pruneAudit } from './logfiles.mjs';
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -92,6 +93,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   const runs = new Map();  // run id -> { room, token, name, sid, prompt, state, time }
   const chats = new Map(); // room -> recent chat entries
   const chatDir = path.join(dataDir, 'ai', 'chat');
+  // a chat file is written anew with its last entries past AI_CHAT_FILE_KB
+  const chatFiles = new ChatFiles(chatDir, { maxBytes: Number(env.AI_CHAT_FILE_KB || 1024) * 1024, log });
   const sessions = new Sessions(dataDir); // facilitation mode (one per room)
   // instructions after the system prompt (admin and room) and the preset requests (ADR 0024)
   const admin = loadAdminSettings(env, log);
@@ -104,6 +107,11 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   // the layout check after the model's answer: how many times per request (0 = off)
   const layoutChecks = Math.max(0, Math.min(3, Number(env.AI_LAYOUT_CHECKS ?? 1) || 0));
   const auditDir = path.join(dataDir, 'audit');
+  // audit files older than AI_AUDIT_KEEP_DAYS days are deleted (0: kept)
+  const auditKeepDays = Number(env.AI_AUDIT_KEEP_DAYS || 0);
+  const prune = () => pruneAudit(auditDir, auditKeepDays).then(gone => { if (gone.length) log('audit files deleted', gone.length); });
+  prune();
+  setInterval(prune, 6 * 3_600_000).unref();
 
   // ---------- shared chat ----------
   // keep: false = only reading (a room that does not exist must not stay in memory)
@@ -128,10 +136,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     list.push(e);
     if (list.length > CHAT_KEEP) list.splice(0, list.length - CHAT_KEEP);
     broadcast(room, { t: 'ai', ...e });
-    try {
-      await fs.mkdir(chatDir, { recursive: true });
-      await fs.appendFile(path.join(chatDir, room + '.jsonl'), JSON.stringify(e) + '\n');
-    } catch (err) { log('chat save failed', room, err.message); }
+    await chatFiles.append(room, e, () => list.slice());
   }
 
   // AI_AUDIT_STDOUT=1: each record also as one line on stdout ("AUDIT {json}"),
@@ -170,7 +175,8 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     if (b.reading != null && b.reading !== 'auto' && b.reading !== 'images') return 'bad reading';
     // starts a facilitation session: { goal }
     if (b.facilitate != null && (typeof b.facilitate !== 'object' || typeof b.facilitate.goal !== 'string' ||
-        !b.facilitate.goal.trim() || b.facilitate.goal.length > 1000)) return 'bad facilitate';
+        !b.facilitate.goal.trim() || b.facilitate.goal.length > 1000 ||
+        (b.facilitate.replace !== undefined && typeof b.facilitate.replace !== 'boolean'))) return 'bad facilitate';
     return checkAttachmentList(b.attachments);
   }
 
@@ -242,6 +248,10 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     filesRead();
     // facilitation mode: a new session (facilitate: { goal }) or the open one of the room
     let session = await sessions.get(room);
+    // a session in progress is replaced only when the person saw it (replace: true)
+    if (body.facilitate && session && !session.finished && body.facilitate.replace !== true) {
+      return sendJson(res, 409, { error: 'session_open' });
+    }
     if (body.facilitate) session = newSession(body.facilitate.goal, String(user.name || 'guest'));
     const facilitating = !!(session && !session.finished);
     let sessionChanged = !!body.facilitate;
@@ -284,7 +294,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     const ops = [];
     const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     const toolCounts = {};
-    let finalText = '', outcome = 'ok', error = null, steps = 0, stop = null, limited = null;
+    let finalText = '', outcome = 'ok', error = null, steps = 0, stop = null, limited = null, estimated = false;
 
     sse('start', { run: runId, token });
     await publish(room, { ev: 'start', run: runId, name, text: body.prompt, ...(files.length ? { files } : {}), ...(body.facilitate ? { facilitate: true } : {}) });
@@ -391,7 +401,17 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       }
     } catch (e) {
       const c = provider.classify(e);
-      if (held.done) held.done(chargeHeld(c.code));
+      // a call that was cut off is billed although its usage never arrives:
+      // the guess the daily limit charges is also the cost shown and logged (R15)
+      if (held.done) {
+        if (chargeHeld(c.code) === null && held.guess) {
+          const est = held.guess(e && e.partialUsage);
+          if (held.done(est)) { // (not when the call had ended and something after it failed)
+            for (const k in usage) usage[k] += est[k] || 0;
+            estimated = true;
+          }
+        } else held.done(false);
+      }
       outcome = c.code === 'aborted' ? 'aborted' : 'error';
       error = c;
       log('AI run failed', room, runId, c.code, typeof e.status === 'number' ? 'status=' + e.status : '');
@@ -409,7 +429,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     }
     // what this run cost (an estimate from list prices; null when the model has no known price)
     const usd = costOf(usage, price.price);
-    const spent = { usage: { ...usage }, usd };
+    const spent = { usage: { ...usage }, usd, ...(estimated ? { estimated: true } : {}) };
     const counts = { add: 0, update: 0, delete: 0 };
     for (const o of ops) counts[o.op]++;
     const r = runs.get(runId);
@@ -432,7 +452,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
     await audit({ kind: 'run', run: runId, room, user: { sub: user.sub || null, name }, provider: provider.name, model: provider.model,
       ...(auditPrompts ? { prompt: body.prompt } : {}), prompt_chars: body.prompt.length,
       prompt_sha256: crypto.createHash('sha256').update(body.prompt).digest('hex'),
-      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), ...(viewed ? { pages_viewed: viewed } : {}), steps: Math.min(steps, maxSteps), stop, usage, usd, ...(facilitating ? { facilitation: true } : {}), ...(layoutFound ? { layout_issues: layoutFound } : {}), ...(limited ? { limited: limited.error } : {}), tools: toolCounts, ops: counts, outcome,
+      diagram_cells: known.size, ...(attached.meta.length ? { attachments: attached.meta } : {}), ...(viewed ? { pages_viewed: viewed } : {}), steps: Math.min(steps, maxSteps), stop, usage, usd, ...(estimated ? { usage_estimated: true } : {}), ...(facilitating ? { facilitation: true } : {}), ...(layoutFound ? { layout_issues: layoutFound } : {}), ...(limited ? { limited: limited.error } : {}), tools: toolCounts, ops: counts, outcome,
       ...(error ? { error: error.code } : {}) });
     sse('done', {});
     open = false;
@@ -461,7 +481,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       r.state = action;
       const c = body.counts || {};
       const counts = { add: n(c.add), update: n(c.update), delete: n(c.delete), skipped: n(c.skipped), kept: n(c.kept),
-        conflicts: n(c.conflicts) };
+        conflicts: n(c.conflicts), containers: n(c.containers), rerouted: n(c.rerouted) };
       await publish(room, { ev: action, run: runId, name: r.name, page,
         ...(action === 'applied' ? { counts, ids: { add: idList(ids.add), update: idList(ids.update) } } : {}) });
       await audit({ kind: 'decision', run: runId, room, user: { sub: user.sub || null, name: String(user.name || '').slice(0, 40) },

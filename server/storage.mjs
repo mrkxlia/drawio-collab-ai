@@ -28,6 +28,12 @@ export class FileStorage {
       throw e;
     }
   }
+  // rooms with a saved diagram (their bytes are measured with DATA_DIR, which holds them)
+  async usage() {
+    let names = [];
+    try { names = await fs.readdir(this.dir); } catch { /* nothing saved yet */ }
+    return { rooms: names.filter(n => n.endsWith('.drawio')).length, bytes: 0 };
+  }
   async save(id, xml) {
     await fs.mkdir(this.dir, { recursive: true });
     const tmp = `${this.file(id)}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
@@ -89,6 +95,20 @@ export class S3Storage {
       ContentType: 'application/vnd.jgraph.mxfile; charset=utf-8' }));
   }
   load(id) { return this.getText(this.key(id)); }
+  // rooms with a saved diagram, and all bytes under the prefix (diagrams and history)
+  async usage() {
+    let rooms = 0, bytes = 0, token;
+    do {
+      const r = await this.client.send(new this.cmd.ListObjectsV2Command({ Bucket: this.bucket,
+        Prefix: this.prefix, ContinuationToken: token }));
+      for (const o of r.Contents || []) {
+        bytes += o.Size || 0;
+        if (o.Key.startsWith(this.prefix + 'diagrams/') && o.Key.endsWith('.drawio')) rooms++;
+      }
+      token = r.IsTruncated ? r.NextContinuationToken : undefined;
+    } while (token);
+    return { rooms, bytes };
+  }
   save(id, xml) { return this.putText(this.key(id), xml); }
 }
 

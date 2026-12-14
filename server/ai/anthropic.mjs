@@ -103,7 +103,19 @@ export async function createClaudeProvider(env, { bedrock = false, foundry = fal
         ? client.beta.messages.stream({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' }, { signal })
         : client.messages.stream(params, { signal });
       stream.on('text', t => { try { onText && onText(t); } catch { /* ignore */ } });
-      const msg = await stream.finalMessage();
+      let msg;
+      try {
+        msg = await stream.finalMessage();
+      } catch (e) {
+        // cut off (stop, timeout): the input it read is known from the start
+        // of the stream, the output is not (counted later, see index.mjs)
+        const p = stream.currentMessage && stream.currentMessage.usage;
+        if (p && e && typeof e === 'object') {
+          e.partialUsage = { input: p.input_tokens || 0, output: p.output_tokens || 0,
+            cacheRead: p.cache_read_input_tokens || 0, cacheWrite: p.cache_creation_input_tokens || 0 };
+        }
+        throw e;
+      }
       const u = msg.usage || {};
       return {
         // passed back unchanged on the next turn (thinking and fallback blocks included)

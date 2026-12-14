@@ -191,7 +191,10 @@
           if (m.isVertex(ch) && ch.geometry && !ch.geometry.relative) {
             var b = absBounds(ch);
             if (b && b.w > 0 && b.h > 0) {
-              var box = { id: String(ch.id), x: b.x, y: b.y, w: b.w, h: b.h, obstacle: !isContainer(m, ch), below: labelBelow(ch) };
+              // a turned shape covers its turned outline (its label turns with it)
+              var rot = Number(styleGet(ch.style, 'rotation')) || 0;
+              var box = { id: String(ch.id), x: b.x, y: b.y, w: b.w, h: b.h, obstacle: !isContainer(m, ch), below: rot % 360 ? 0 : labelBelow(ch) };
+              if (rot % 360) { box = window.CollabRoute.rotatedBox(box, rot); box.rot = rot; }
               boxes.push(box);
               vById[box.id] = box;
               if (!box.obstacle) { var lb = containerLabelBox(ch, b); if (lb) boxes.push(lb); }
@@ -242,9 +245,16 @@
         if (!r) return;
         var o = absOrigin(e);
         var styl = styleList(e.style);
-        var set = { edgeStyle: 'orthogonalEdgeStyle', exitX: r.exit.x, exitY: r.exit.y, exitDx: 0, exitDy: 0,
-          entryX: r.entry.x, entryY: r.entry.y, entryDx: 0, entryDy: 0 };
+        // ports of turned shapes: on the unturned shape; at other angles than
+        // quarter turns none (draw.io starts the line from the outline)
+        var sb = vById[String(e.source.id)], tb = vById[String(e.target.id)];
+        var exit = sb.rot ? window.CollabRoute.unrotatePort(r.exit, sb.rot) : r.exit;
+        var entry = tb.rot ? window.CollabRoute.unrotatePort(r.entry, tb.rot) : r.entry;
+        var set = { edgeStyle: 'orthogonalEdgeStyle',
+          exitX: exit && exit.x, exitY: exit && exit.y, exitDx: exit && 0, exitDy: exit && 0,
+          entryX: entry && entry.x, entryY: entry && entry.y, entryDx: entry && 0, entryDy: entry && 0 };
         for (var k in set) {
+          if (set[k] == null) { styl = styl.filter(function (x) { return x[0] !== k; }); continue; }
           var v = String(set[k]), found = false;
           for (var j = 0; j < styl.length; j++) if (styl[j][0] === k) { styl[j] = [k, v]; found = true; }
           if (!found) styl.push([k, v]);
@@ -257,6 +267,14 @@
         changed.push(e);
       });
       return changed;
+    }
+    // an edge's path as draw.io draws it now (page coordinates), or null
+    function drawnPath(e) {
+      var view = graph.view, s = view.scale, tr = view.translate;
+      var st = view.getState(e);
+      if (!st || !st.absolutePoints || st.absolutePoints.length < 2) return null;
+      return st.absolutePoints.map(function (p) { return p ? { x: p.x / s - tr.x, y: p.y / s - tr.y } : null; })
+        .filter(Boolean);
     }
     // "線を整える": the selected edges, else every edge of the current page; one undoable change
     function tidyEdges() {
@@ -274,16 +292,11 @@
           }
         })(m.root);
       }
-      var view = graph.view, s = view.scale, tr = view.translate;
-      var pathOf = function (e) {
-        var st = view.getState(e);
-        if (!st || !st.absolutePoints || st.absolutePoints.length < 2) return null;
-        return st.absolutePoints.map(function (p) { return p ? { x: p.x / s - tr.x, y: p.y / s - tr.y } : null; })
-          .filter(Boolean);
-      };
       var changed = [];
       m.beginUpdate();
-      try { changed = routeEdges(m, m.root, edges, pathOf, true); } finally { m.endUpdate(); }
+      // straight lines become orthogonal only when chosen (on the whole page
+      // they may be straight on purpose)
+      try { changed = routeEdges(m, m.root, edges, drawnPath, sel.length > 0); } finally { m.endUpdate(); }
       return { edges: edges.length, routed: changed.length, limited: routeLimited, selection: sel.length > 0 };
     }
 
@@ -555,7 +568,30 @@
         if (touched.add.indexOf(id) < 0 && touched.update.indexOf(id) < 0) touched.update.push(id);
       });
       var counts = { add: touched.add.length, update: touched.update.length, delete: touched.delete.length };
-      return { pages: pages, routed: routed.length, page: page, pageId: ctx.pageId, touched: touched, deletedBounds: deletedBounds, counts: counts, model: m };
+      return { pages: pages, routed: routed.length, routedIds: routed.map(function (e) { return String(e.id); }),
+        page: page, pageId: ctx.pageId, touched: touched, deletedBounds: deletedBounds, counts: counts, model: m };
+    }
+
+    // Where every shape of a page is (position, size, container, turn): to see
+    // whether shapes moved between a proposal and its approval (R21).
+    function shapePlaces(pages, pageId) {
+      var page = findPage(pages, pageId), out = Object.create(null);
+      if (!page) return out;
+      ui.updatePageRoot(page);
+      (function walk(c) {
+        for (var i = 0; i < (c.children ? c.children.length : 0); i++) {
+          var ch = c.children[i], g = ch.geometry;
+          if (ch.vertex && g) out[ch.id] = [g.x, g.y, g.width, g.height, ch.parent && ch.parent.id, styleGet(ch.style, 'rotation') || 0].join(',');
+          walk(ch);
+        }
+      })(page.root);
+      return out;
+    }
+    function samePlaces(a, b) {
+      var n = 0;
+      for (var k in a) { if (a[k] !== b[k]) return false; n++; }
+      for (k in b) n--;
+      return n === 0;
     }
 
     // ---------- preview ----------
@@ -787,7 +823,7 @@
         if (!p || !I.isReady() || api.viewOnly) return null;
         I.flushLocal();
         var diff = ui.diffPages(p.ctx.base, p.pages);
-        var stats = { add: 0, update: 0, delete: 0, skipped: 0, kept: 0, conflicts: 0 };
+        var stats = { add: 0, update: 0, delete: 0, skipped: 0, kept: 0, conflicts: 0, containers: 0 };
         var cur = I.cellIndex(ui.pages), base = I.cellIndex(p.ctx.base);
         var pid = p.pageId;
         var pu = diff[U] && diff[U][pid];
@@ -803,6 +839,30 @@
               stats.delete++;
               return true;
             });
+            // A container goes with everything in it: one that holds cells
+            // not deleted with it (added or changed by people meanwhile, or
+            // kept above) stays, and so do the containers around it (R17).
+            var gone = Object.create(null);
+            cells[REM].forEach(function (id) { gone[id] = true; });
+            var holds = function (c) {
+              for (var i = 0; i < (c.children ? c.children.length : 0); i++) {
+                var ch = c.children[i];
+                if (!gone[ch.id] || holds(ch)) return true;
+              }
+              return false;
+            };
+            for (var more = true; more;) {
+              more = false;
+              cells[REM] = cells[REM].filter(function (id) {
+                var c = cur(pid, id);
+                if (!c || !holds(c)) return true;
+                delete gone[id];
+                stats.delete--;
+                stats.containers++;
+                more = true;
+                return false;
+              });
+            }
             if (!cells[REM].length) delete cells[REM];
           }
           // updates: cells deleted meanwhile are skipped; styles are merged key by key
@@ -832,8 +892,21 @@
         }
         delete proposals[runId];
         hidePreview();
+        // shapes moved (or came or went) since the request: the proposal's
+        // lines were routed around where they were; route them again on the
+        // diagram as it is now, in the same undoable change (R21)
+        var stale = p.routedIds && p.routedIds.length && pid === I.currentPageId() &&
+          !samePlaces(shapePlaces(p.ctx.base, pid), shapePlaces(ui.pages, pid));
         if (!mxUtils.isEmptyObject(diff)) {
-          I.file.patch([diff], null, true);
+          var m = graph.model;
+          m.beginUpdate();
+          try {
+            I.file.patch([diff], null, true);
+            if (stale) {
+              var again = p.routedIds.map(function (id) { return m.getCell(id); }).filter(Boolean);
+              try { stats.rerouted = routeEdges(m, m.root, again, drawnPath, false).length; } catch (e) { console.error('edge routing failed', e); }
+            }
+          } finally { m.endUpdate(); }
           I.flushLocal();
         }
         return { page: pid, counts: stats, ids: applied };

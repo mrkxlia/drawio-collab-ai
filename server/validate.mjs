@@ -60,6 +60,12 @@ export function validateMessage(m) {
     case 'snapshot':
       return Number.isInteger(m.seq) && typeof m.xml === 'string' &&
         (m.label === undefined || isStr(m.label, 60));
+    case 'snapshot-part':
+      // a snapshot larger than one message, in order (i = 0, 1, ...)
+      return Number.isInteger(m.seq) && Number.isInteger(m.i) && m.i >= 0 && typeof m.data === 'string' &&
+        (m.last === undefined || typeof m.last === 'boolean') && (m.label === undefined || isStr(m.label, 60));
+    case 'resume':
+      return true;
     case 'view':
       // visible area of a user, for "follow"
       return isStr(m.page, MAX_ID) && isNum(m.x) && isNum(m.y) && isNum(m.w) && isNum(m.h) &&

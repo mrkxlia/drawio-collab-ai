@@ -102,6 +102,19 @@
   <form method="dialog">
     <h2>共有</h2>
     <div id="shareLinks"></div>
+    <div id="shareOptions" hidden>
+      <label>有効期限
+        <select id="shareDays">
+          <option value="0">既定</option>
+          <option value="1">1 日</option>
+          <option value="7">7 日</option>
+          <option value="30">30 日</option>
+          <option value="365">1 年</option>
+        </select>
+      </label>
+      <span id="shareExpires" class="hint"></span>
+      <button type="button" id="revokeLinks" hidden>今までのリンクをすべて無効にする</button>
+    </div>
     <p class="hint" id="shareHint"></p>
     <button value="close">閉じる</button>
   </form>

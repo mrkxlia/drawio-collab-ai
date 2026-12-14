@@ -102,8 +102,9 @@ export class Limits {
     return true;
   }
 
-  // Before a model call: holds the most it can cost. -> { refused } or { done(usage) }
+  // Before a model call: holds the most it can cost. -> { refused } or { done(usage), guess(partial) }
   // done(usage) charges the real usage, done(null) a guess from the time it ran (100 tokens/s, at least 2000), done(false) nothing.
+  // guess(partial): that guess as usage (the input as far as known: partial, else the estimate).
   hold(key, tokens) {
     const refused = this.reached(key);
     if (refused) return { refused };
@@ -111,12 +112,17 @@ export class Limits {
     const usd = cost(this.maxOutput), start = this.now();
     this.move(key, usd);
     let open = true;
-    return { usd, done: usage => {
-      if (!open) return;
+    const guessOut = () => Math.round(Math.min(this.maxOutput, Math.max(2000, (this.now() - start) / 10)));
+    return { usd, guess: partial => ({
+      input: partial && partial.input ? partial.input : tokens, output: Math.max(guessOut(), (partial && partial.output) || 0),
+      cacheRead: (partial && partial.cacheRead) || 0, cacheWrite: (partial && partial.cacheWrite) || 0,
+    }), done: usage => { // -> whether this call was still open (charged now)
+      if (!open) return false;
       open = false;
       this.move(key, -usd);
       if (usage !== false) this.add(key, usage ? costOf(usage, this.price)
         : cost(Math.min(this.maxOutput, Math.max(2000, (this.now() - start) / 10))));
+      return true;
     } };
   }
   move(key, usd) {

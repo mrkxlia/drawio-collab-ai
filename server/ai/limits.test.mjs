@@ -9,7 +9,7 @@ import { Limits, addressKey, clientAddress } from './limits.mjs';
 import { createAi } from './index.mjs';
 import { setMockScript, mockLog } from './mock.mjs';
 
-const tmp = t => { const d = mkdtempSync(path.join(os.tmpdir(), 'lim-')); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
+const tmp = t => { const d = mkdtempSync(path.join(os.tmpdir(), 'lim-')); t.after(() => rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })); return d; };
 const M = 1e6; // 1 M output tokens at 1 USD/MTok = 1 USD
 const price = [0, 1, 0, 0];
 const make = (dataDir, env = {}, extra = {}) => new Limits(env, { dataDir, price, ...extra }).load();
@@ -146,6 +146,13 @@ test('AI: asking and closing the tab at once is charged; a limit reached in the 
   await r.done;
   assert.ok(ai.limits.spent.all > 10, 'charged ' + ai.limits.spent.all);
   assert.ok(Math.abs(ai.limits.held.all) < 1e-6);
+  // ... and what is charged is what the chat shows and the audit log keeps, marked as an estimate (R15)
+  const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const rec = readFileSync(path.join(d, 'audit', `ai-${day}.jsonl`), 'utf8').trim().split('\n').map(l => JSON.parse(l)).find(x => x.kind === 'run');
+  assert.equal(rec.outcome, 'aborted');
+  assert.equal(rec.usage_estimated, true);
+  assert.ok(rec.usage.output >= 2000 && rec.usage.input > 0, JSON.stringify(rec.usage));
+  assert.ok(Math.abs(rec.usd - ai.limits.spent.all) < 1e-9);
 
   ai.limits.user = 0.5;
   const op = { op: 'add_vertex', id: 'n1', label: 'A', style: 'rounded=1;', x: 0, y: 0, width: 80, height: 40 };
@@ -156,4 +163,15 @@ test('AI: asking and closing the tab at once is charged; a limit reached in the 
   assert.match(m.res.out, /first/);
   assert.match(m.res.out, /利用上限に達したため、途中で止めました/);
   assert.doesNotMatch(m.res.out, /never/);
+});
+
+test('limits: the guess of a cut-off call uses the input read so far; a call that ended is not guessed again', async t => {
+  let now = 0;
+  const l = await make(tmp(t), {}, { now: () => now });
+  const h = l.hold('ip:a', 500);
+  now = 50_000;
+  assert.deepEqual(h.guess(null), { input: 500, output: 5000, cacheRead: 0, cacheWrite: 0 });
+  assert.deepEqual(h.guess({ input: 1200, output: 1, cacheRead: 300, cacheWrite: 0 }), { input: 1200, output: 5000, cacheRead: 300, cacheWrite: 0 });
+  assert.equal(h.done({ input: 1, output: 1 }), true);
+  assert.equal(h.done(h.guess(null)), false); // charged once
 });

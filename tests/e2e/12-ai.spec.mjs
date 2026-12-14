@@ -6,6 +6,7 @@
 import { test, expect } from '@playwright/test';
 import zlib from 'node:zlib';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { uniqueRoom, openUser, openUrl, closeAll, expectConverged, insertVertex, setLabel, getLabel,
   inGraph, cellCount } from './helpers.mjs';
 
@@ -245,6 +246,75 @@ test('unsafe tool calls are refused and corrected; labels are plain text', async
   await closeAll([A]);
 });
 
+// REVIEW.md R17 (2026-12-14): deleting a container also deleted what others
+// put into it while the proposal waited.
+test('a proposal that deletes a container keeps it when others added to it meanwhile', async ({ browser, request }) => {
+  const room = uniqueRoom('ai-container');
+  const A = await openUser(browser, room, 'alice');
+  const B = await openUser(browser, room, 'bob');
+  const ids = await inGraph(A, (ui, graph) => {
+    const g = graph.insertVertex(graph.getDefaultParent(), null, 'group', 40, 40, 400, 240, 'container=1;rounded=1;');
+    const k = graph.insertVertex(g, null, 'K', 20, 40, 80, 40);
+    const s = graph.insertVertex(graph.getDefaultParent(), null, 'solo', 600, 40, 80, 40);
+    return { g: g.id, k: k.id, s: s.id };
+  });
+  await expectConverged([A, B]);
+  await script(request, 'delgroup', [
+    { tools: [{ name: 'edit_cells', input: { ops: [{ op: 'delete', id: 'c1' }, { op: 'delete', id: 'c3' }] } }] },
+    { text: 'グループと solo を消します。' },
+  ]);
+  await ask(A, '[[mock:delgroup]] 消して');
+  await expect(lastRun(A).locator('button', { hasText: '適用する' })).toBeVisible({ timeout: 15_000 });
+  // the ids in the context: c1 = the group, c3 = solo (c2 = K, inside)
+  const last = await (await request.get(`${BASE}/__test/ai-last`)).json();
+  expect(last.messages[0].content[0].text).toMatch(/id="c1" label="group"/);
+  expect(last.messages[0].content[0].text).toMatch(/id="c3" label="solo"/);
+  // meanwhile bob puts a shape into the group
+  const added = await inGraph(B, (ui, graph, g) => graph.insertVertex(graph.model.getCell(g), null, 'by bob', 200, 40, 80, 40).id, ids.g);
+  await expectConverged([A, B]);
+  await lastRun(A).locator('button', { hasText: '適用する' }).click();
+  await expect(lastRun(B).locator('.ai-status')).toContainText('コンテナ 1 個は削除せずに残しました');
+  await expectConverged([A, B]);
+  const has = id => inGraph(B, (ui, graph, i) => !!graph.model.getCell(i), id);
+  expect(await has(ids.g)).toBe(true);    // the group stays, with bob's shape in it
+  expect(await has(added)).toBe(true);
+  expect(await has(ids.k)).toBe(false);   // what the AI meant to delete with it is gone
+  expect(await has(ids.s)).toBe(false);
+  await closeAll([A, B]);
+});
+
+// REVIEW.md R20 (2026-12-14): when the report of an applied proposal did not
+// reach the server, the others kept its outlines for good.
+test('the decision on a proposal is sent again until it arrives; the others\' outlines end', async ({ browser, request }) => {
+  const room = uniqueRoom('ai-report');
+  const A = await openUser(browser, room, 'alice');
+  const B = await openUser(browser, room, 'bob');
+  const X = await insertVertex(A, 'X', 40, 40);
+  await expectConverged([A, B]);
+  await script(request, 'upd1', [
+    { tools: [{ name: 'edit_cells', input: { ops: [{ op: 'update', id: 'c1', label: 'X2' }] } }] },
+    { text: '変えます。' },
+  ]);
+  await ask(A, '[[mock:upd1]] 変えて');
+  await expect(lastRun(A).locator('button', { hasText: '適用する' })).toBeVisible({ timeout: 15_000 });
+  await expect.poll(async () => (await outlines(B)).map(o => o.id)).toEqual([X]);
+  // the first two reports are lost on the way
+  let lost = 0;
+  await A.page.route(/\/api\/rooms\/[^/]+\/ai\/[A-Za-z0-9_-]+\?/, route => {
+    if (route.request().method() === 'POST' && lost < 2) { lost++; return route.abort(); }
+    return route.continue();
+  });
+  await lastRun(A).locator('button', { hasText: '適用する' }).click();
+  await expect(A.page.locator('#toasts .toast.warn')).toContainText('まだ知らせられていません');
+  await expect(lastRun(B).locator('.ai-status')).toContainText('alice さんが適用しました', { timeout: 20_000 });
+  expect(lost).toBe(2);
+  // the change outlines (green) end after a while, the preview outline is gone at once
+  expect((await outlines(B)).every(o => o.color === '#16a34a')).toBe(true);
+  await expectConverged([A, B]);
+  expect(await getLabel(B, X)).toBe('X2');
+  await closeAll([A, B]);
+});
+
 test('one run per room, stop, viewers, other origins; the API key never reaches the browser', async ({ browser, request }) => {
   const SECRET = 'sk-ant-test-SECRET-never-sent';
   await script(request, 'slow', [{ text: 'ゆっくり考えます。', delay: 4000 }, { text: '終わり' }]);
@@ -273,6 +343,9 @@ test('one run per room, stop, viewers, other origins; the API key never reaches 
   // stop
   await A.page.click('#aiStop');
   await expect(lastRun(A).locator('.ai-status')).toContainText('停止しました');
+  // the stopped call is billed although its usage never arrived: it is shown and logged as an estimate (R15)
+  await expect(lastRun(V).locator('.ai-usage')).toContainText('見積もり');
+  await expect(lastRun(V).locator('.ai-usage')).toContainText('$');
   await expect.poll(async () => (await request.post(`${BASE}/api/rooms/${room}/ai?name=bob`,
     { data: { ...body, prompt: '[[mock:none]] ok' }, headers: { Origin: BASE } })).status()).toBe(200);
 
@@ -381,7 +454,11 @@ test('attached documents: Office files are read on the server, images are shrunk
   // the audit log has the files' names, kinds, sizes and hashes (not their content)
   const runId = await lastRun(B).getAttribute('data-run');
   const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  const rec = fs.readFileSync(`test-data/audit/ai-${day}.jsonl`, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  // against the Docker image (E2E_EXTERNAL=1) the log is inside the container
+  const audit = process.env.E2E_EXTERNAL === '1'
+    ? execFileSync('docker', ['compose', '-f', 'docker-compose.test.yml', 'exec', '-T', 'open', 'cat', `/data/audit/ai-${day}.jsonl`], { encoding: 'utf8' })
+    : fs.readFileSync(`test-data/audit/ai-${day}.jsonl`, 'utf8');
+  const rec = audit.trim().split('\n').map(l => JSON.parse(l))
     .find(r => r.kind === 'run' && r.run === runId);
   expect(rec.attachments.map(a => [a.name, a.kind])).toEqual([['arch.pptx', 'pptx'], ['photo.jpg', 'image']]);
   expect(rec.attachments[0].sha256).toMatch(/^[0-9a-f]{64}$/);
@@ -501,6 +578,13 @@ test('facilitation: the AI plans the agenda, the room follows it step by step, d
   let last = await (await request.get(`${BASE}/__test/ai-last`)).json();
   expect(last.system).toContain('# Facilitation mode');
   expect(last.tools).toContain('update_session');
+  // REVIEW.md (minor, 2026-12-14): starting another session while one is in
+  // progress (somebody else started it a moment before) is refused, not replaced
+  const fbody = { prompt: 'x', context: { text: '', ids: {}, selection: [], pageName: 'p' }, facilitate: { goal: '別の目的' } };
+  const again = await request.post(`${BASE}/api/rooms/${room}/ai?name=carol`, { data: fbody, headers: { Origin: BASE } });
+  expect(again.status()).toBe(409);
+  expect((await again.json()).error).toBe('session_open');
+  await expect(A.page.locator('#aiSessionGoal')).toContainText('可用性を上げる案を決める');
 
   // bob moves it on (anybody in the room can): the session goes with every request
   await script(request, 'facil', [

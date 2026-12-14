@@ -156,3 +156,31 @@ test('large diagram (1,500 shapes): join time and edit latency', async ({ browse
   expect(samples[5]).toBeLessThan(2000);
   await closeAll([A, B]);
 });
+
+// REVIEW.md (minor, 2026-12-14): an op that never arrived (a gap in the
+// sequence numbers) makes the client reload at once, not only at the next
+// hash check.
+test('a missing op (gap in the sequence numbers) is noticed at once and the state reloaded', async ({ browser }) => {
+  const room = uniqueRoom('seq-gap');
+  const A = await openUser(browser, room, 'alice');
+  const B = await openUser(browser, room, 'bob');
+  await insertVertex(B, 'first', 40, 40);
+  await expectConverged([A, B]);
+  // alice's browser loses the next op from the server
+  await A.frame.evaluate(() => {
+    const get = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data').get;
+    window.__dropOp = true;
+    Object.defineProperty(MessageEvent.prototype, 'data', { configurable: true, get() {
+      const d = get.call(this);
+      if (window.__dropOp && typeof d === 'string' && d.startsWith('{"t":"op"')) { window.__dropOp = false; return '{"t":"dropped"}'; }
+      return d;
+    } });
+  });
+  await insertVertex(B, 'lost on the way', 200, 40);
+  await expect.poll(() => A.frame.evaluate(() => window.__dropOp)).toBe(false);
+  await insertVertex(B, 'next', 360, 40);
+  await expect.poll(() => A.frame.evaluate(() => window.__collab.gaps || 0), { timeout: 5_000 }).toBe(1);
+  await expectConverged([A, B]);
+  expect(await cellCount(A)).toBe(3);
+  await closeAll([A, B]);
+});

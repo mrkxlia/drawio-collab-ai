@@ -160,7 +160,10 @@ test('room: edits without a snapshot and the catch-up tail are bounded', () => {
   // ops of just under 1 MB each (counted as the text kept)
   for (let i = 1; i <= 101; i++) room.op('ed', { id: 'o' + i, diff: { x: 'a'.repeat(MB - 200) } });
   assert.equal(room.ops.length, 100);
-  assert.ok(got.ed.includes('close 1008'));
+  // refused without cutting the connection; the room is read-only (R18)
+  assert.ok(got.ed.includes('refused') && got.ed.includes('full'));
+  assert.equal(got.ed.includes('close 1008'), false);
+  room.resume('ed');
   room.snapshotFrom('ed', { seq: 100, xml: '<mxfile/>' });
   clearTimeout(room.saveTimer);
   assert.equal(room.ops.length, 16);
@@ -516,4 +519,82 @@ test('S3: instructions of many rooms do not stay in memory', async t => {
   for (let i = 0; i < 300; i++) await ri.set('room' + i, 'text ' + i, 'me');
   assert.ok(ri.cache.size <= 200);
   assert.equal((await ri.get('room0')).text, 'text 0'); // still on disk
+});
+
+// ---------- R18: diagrams larger than one message (2026-12-14) ----------
+
+function r18Room(opts = {}) {
+  const room = new Room('r18', { storage: { load: async () => null, save: async () => {} }, maxMessage: 1000, ...opts });
+  const got = { a: [], b: [] };
+  const ws = list => ({ readyState: 1, bufferedAmount: 0, send: m => list.push(JSON.parse(m)), close: c => list.push({ t: 'close ' + c }) });
+  room.join('a', ws(got.a), 'a', null, false, 'pa');
+  room.join('b', ws(got.b), 'b', null, false, 'pb');
+  return { room, got };
+}
+
+test('R18: a snapshot larger than one message is put together from parts', () => {
+  const { room } = r18Room();
+  room.op('a', { id: 'o1', diff: {} });
+  const xml = '<mxfile>' + 'y'.repeat(2500) + '</mxfile>';
+  const before = totals.snapshots;
+  room.snapshotPart('a', { seq: 1, i: 0, data: xml.slice(0, 1000) });
+  room.snapshotPart('b', { seq: 1, i: 0, data: 'other' });          // another sender waits its turn
+  room.snapshotPart('a', { seq: 1, i: 1, data: xml.slice(1000, 2000) });
+  assert.equal(totals.snapshots - before, 2000);                     // parts are counted while they come
+  room.snapshotPart('a', { seq: 1, i: 2, data: xml.slice(2000), last: true });
+  clearTimeout(room.saveTimer);
+  assert.equal(room.snapshot.xml, xml);
+  assert.equal(room.snapshot.seq, 1);
+  assert.equal(room.parts, null);
+  room.dispose();
+});
+
+test('R18: parts out of order, too large, or from a leaver are dropped', () => {
+  const { room } = r18Room({ maxDiagram: 1500 });
+  room.op('a', { id: 'o1', diff: {} });
+  const before = totals.snapshots;
+  room.snapshotPart('a', { seq: 1, i: 0, data: 'a'.repeat(800) });
+  room.snapshotPart('a', { seq: 1, i: 2, data: 'b', last: true });  // a gap
+  assert.equal(room.parts, null);
+  assert.equal(room.snapshot.seq, 0);
+  room.snapshotPart('a', { seq: 1, i: 0, data: 'a'.repeat(800) });
+  room.snapshotPart('a', { seq: 1, i: 1, data: 'a'.repeat(800), last: true }); // over 1500
+  assert.equal(room.parts, null);
+  assert.equal(room.snapshot.seq, 0);
+  room.snapshotPart('b', { seq: 1, i: 0, data: 'a'.repeat(800) });
+  room.leave('b');
+  assert.equal(room.parts, null);
+  assert.equal(totals.snapshots, before);
+  assert.equal(validateMessage({ t: 'snapshot-part', seq: 1, i: -1, data: 'x' }), false);
+  assert.equal(validateMessage({ t: 'snapshot-part', seq: 1, i: 0, data: 'x', last: true }), true);
+  room.dispose();
+});
+
+test('R18: a full room refuses edits without cutting anyone off, and takes them again once saved', () => {
+  const { room, got } = r18Room();
+  const MB = 1024 * 1024;
+  for (let i = 1; i <= 100; i++) room.op('a', { id: 'o' + i, diff: { x: 'a'.repeat(MB - 200) } });
+  room.op('a', { id: 'o101', diff: { x: 'a'.repeat(MB - 200) } });
+  const t = list => list.map(m => m.t);
+  assert.ok(t(got.a).includes('refused'));
+  assert.ok(t(got.b).includes('full'));                               // everybody is told
+  assert.equal(t(got.a).some(x => x.startsWith('close')), false);
+  room.op('b', { id: 'small', diff: {} });                            // nobody's edits go in
+  assert.equal(got.b.filter(m => m.t === 'refused').length, 1);
+  room.op('a', { id: 'o102', diff: {} });                             // still in flight before 'resume'
+  assert.equal(room.seq, 100);
+  // a newcomer learns it in the welcome
+  const c = [];
+  room.join('c', { readyState: 1, bufferedAmount: 0, send: m => c.push(JSON.parse(m)), close() {} }, 'c', null, false, 'pc');
+  assert.equal(c[0].full, true);
+  // saved: edits are taken again
+  room.snapshotFrom('a', { seq: 100, xml: '<mxfile/>' });
+  clearTimeout(room.saveTimer);
+  assert.deepEqual(got.b.filter(m => m.t === 'full').map(m => m.on), [true, false]);
+  room.op('a', { id: 'o103', diff: {} });
+  assert.equal(room.seq, 100);                                        // a has not said 'resume'
+  room.resume('a');
+  room.op('a', { id: 'o104', diff: {} });
+  assert.equal(room.seq, 101);
+  room.dispose();
 });

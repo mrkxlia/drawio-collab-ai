@@ -132,8 +132,14 @@
     // The server closes the connection on a larger message (and the client
     // would send it again on every reconnect): told in the welcome.
     var maxMessage = 8 * 1024 * 1024;
+    // A larger snapshot is sent in parts, up to this size (also told).
+    var maxDiagram = 64 * 1024 * 1024;
     var warnedSnapshot = false;
+    // The server takes no edits for now (too many unsaved, the diagram
+    // could not be saved): the editor is read-only until it says otherwise.
+    var frozen = false, frozenTimer = null;
     var outdated = false;     // server runs another draw.io build: reload needed
+    var denied = false;       // the server makes no new room now (StorageQuota)
     var idle = false;         // disconnected because nobody used this tab
     var failures = 0;         // connection attempts that failed in a row
     var idleTimer = null, idleDeadline = 0, checkDue = false;
@@ -551,6 +557,17 @@
       var f = diffAttrs(shadowAttrs, attrs);
       if (f) diff[EditorUi.DIFF_FILE] = f;
       if (mxUtils.isEmptyObject(diff)) { clearDirty(); return; }
+      if (frozen) {
+        // the server takes no edits now (the editor is disabled, but scripts
+        // and the AI can still change the model): back to the shared state
+        api.refused = (api.refused || 0) + 1;
+        render();
+        shadow = clonePages();
+        shadowAttrs = readAttrs(ui.fileNode);
+        clearDirty();
+        emit();
+        return;
+      }
       var op = { id: clientId + ':' + (++opCounter), diff: copy(diff) };
       // base styles for the style merge
       var sb = null, find = cellIndex(shadow);
@@ -659,15 +676,81 @@
         if (!ready || !confirmed || !ws || ws.readyState !== 1) return;
         acksSinceSnapshot = 0;
         // the confirmed state is exactly the server state at lastSeq
-        var text = JSON.stringify({ t: 'snapshot', seq: lastSeq, xml: confirmedXml() });
-        if (fits(text)) { ws.send(text); return; }
+        if (sendSnapshot(confirmedXml())) return;
         // the edits are still shared and kept (op log), but not merged into the saved diagram
         api.snapshotTooLarge = (api.snapshotTooLarge || 0) + 1;
         if (!warnedSnapshot) {
           warnedSnapshot = true;
-          notify('warn', 'この図は ' + MB(maxMessage) + ' を超えたため、まとめて保存できません。画像を小さくするか、図を分けてください');
+          notify('warn', 'この図は ' + MB(maxDiagram) + ' を超えたため、まとめて保存できません。' +
+            'このまま編集を続けると、保存されていない変更が多くなったところで閲覧専用になります。画像を小さくするか、図を分けてください');
         }
       }, delay);
+    }
+
+    // Sends the confirmed state (as of lastSeq): in one message, or in parts
+    // when it is larger than one message. false: larger than the server takes.
+    function sendSnapshot(xml, label) {
+      var whole = { t: 'snapshot', seq: lastSeq, xml: xml };
+      if (label != null) whole.label = label;
+      var text = JSON.stringify(whole);
+      if (fits(text)) { ws.send(text); return true; }
+      // as the server counts it (two bytes a character once any is above U+00FF)
+      if (xml.length * (/[^\x00-\xff]/.test(xml) ? 2 : 1) > maxDiagram) return false;
+      var parts = [], at = 0, size = Math.floor(maxMessage / 4);
+      while (at < xml.length) {
+        var n = Math.min(size, xml.length - at), m;
+        for (;;) {
+          var part = { t: 'snapshot-part', seq: lastSeq, i: parts.length, data: xml.slice(at, at + n) };
+          if (!parts.length && label != null) part.label = label;
+          if (at + n >= xml.length) part.last = true;
+          m = JSON.stringify(part);
+          if (fits(m)) break;
+          n = Math.floor(n / 2); // escaped characters take more room
+        }
+        parts.push(m);
+        at += n;
+      }
+      api.snapshotParts = (api.snapshotParts || 0) + 1;
+      parts.forEach(function (m) { ws.send(m); });
+      return true;
+    }
+
+    // The server refused own edits (the room is full): they are dropped, the
+    // editor shows the shared state again. Edits still on the way are refused
+    // too, until the server reads 'resume'.
+    function onRefused() {
+      if (pending.length) {
+        api.refused = (api.refused || 0) + pending.length;
+        pending = [];
+        render();
+        emit();
+      }
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'resume' }));
+      setFrozen(true);
+    }
+
+    function retrySnapshot() {
+      clearTimeout(frozenTimer);
+      if (!frozen || !ready || !ws || ws.readyState !== 1) return;
+      if (!sendSnapshot(confirmedXml())) return; // too large: nothing to try again
+      frozenTimer = setTimeout(retrySnapshot, 10000);
+    }
+
+    function setFrozen(on) {
+      on = !!on;
+      if (frozen === on) return;
+      frozen = api.frozen = on;
+      if (ready && !outdated) graph.setEnabled(!api.viewOnly && !frozen);
+      if (on) {
+        notify('warn', '保存されていない変更が多すぎるため、いまは編集できません（閲覧専用）。' +
+          '保存できるようになると、また編集できます。画像を小さくするか、図を分けてください');
+        // a snapshot may make room again (tried again while read-only)
+        if (!api.viewOnly) retrySnapshot();
+      } else {
+        notify('info', 'また編集できるようになりました');
+        if (ready) scheduleFlush();
+      }
+      emit();
     }
 
     // ---------- changes lost to a concurrent delete ----------
@@ -794,6 +877,7 @@
       mySid = msg.sid;
       api.sid = msg.sid;
       if (msg.limit > 0) maxMessage = msg.limit;
+      if (msg.diagramLimit > 0) maxDiagram = msg.diagramLimit;
       api.peers = msg.peers;
       api.color = msg.color;
       api.role = msg.role;
@@ -815,7 +899,10 @@
       retry = 0;
       failures = 0;
       api.state = 'online';
-      graph.setEnabled(!api.viewOnly);
+      frozen = api.frozen = !!msg.full;
+      graph.setEnabled(!api.viewOnly && !frozen);
+      if (frozen) setTimeout(retrySnapshot, 0);
+      if (frozen) notify('warn', '保存されていない変更が多すぎるため、いまは編集できません（閲覧専用）。保存できるようになると、また編集できます');
       setTimeout(function () { if (ready) scheduleReactiveFlush(); }, 0);
       // Ops still pending were never sequenced (or the ack was lost): send
       // them again; the server ignores ids it has already sequenced.
@@ -826,6 +913,9 @@
 
     function onOp(msg) {
       if (msg.seq <= lastSeq) return; // already have it
+      // one missing in between: this state would differ from everybody's
+      // (found later by the hash check anyway; reload now)
+      if (msg.seq !== lastSeq + 1) { api.gaps = (api.gaps || 0) + 1; resync('gap before seq ' + msg.seq); return; }
       flushLocal();
       // a viewer's editor must show the shared state only (its edits are not sent)
       var clean = !api.viewOnly || mxUtils.isEmptyObject(diffFromShadow());
@@ -881,6 +971,20 @@
             case 'welcome': api.authExpired = false; onWelcome(msg); break;
             case 'op': if (ready) onOp(msg); break;
             case 'ack': onAck(msg); break;
+            case 'refused': onRefused(); break;
+            case 'denied':
+              // no new room now (storage full, too many new rooms): reconnecting cannot help
+              denied = true;
+              api.state = 'denied';
+              notify('warn', {
+                'too many new rooms': '新しい部屋を作りすぎています。しばらくしてから開き直してください',
+                'storage full': 'サーバーの保存領域が一杯のため、新しい部屋を作れません。管理者に連絡してください',
+                'link expired': 'このリンクの有効期限が切れました。新しいリンクを受け取ってください',
+                'link revoked': 'この部屋のリンクは無効になりました。新しいリンクを受け取ってください'
+              }[msg.reason] || 'この部屋には入れません');
+              emit();
+              break;
+            case 'full': setFrozen(msg.on); break;
             case 'peers': api.peers = msg.peers; emit(); break;
             case 'leave': removeRemote(msg.sid); break;
             case 'cursors': onCursors(msg.list); break;
@@ -904,7 +1008,7 @@
       };
       sock.onclose = function () {
         if (ws === sock) ws = null;
-        if (outdated) return; // a reload is needed, reconnecting cannot help
+        if (outdated || denied) return; // a reload is needed, reconnecting cannot help
         for (var sid in remotes) removeRemote(sid);
         if (idle) { api.state = 'idle'; emit(); return; }
         failures = opened ? 0 : failures + 1;
@@ -1163,9 +1267,10 @@
         var t0 = Date.now();
         (function wait() {
           if (pending.length && Date.now() - t0 < 5000) return setTimeout(wait, 100);
-          var text = JSON.stringify({ t: 'snapshot', seq: lastSeq, xml: confirmedXml(), label: String(label || '').slice(0, 60) });
-          if (!fits(text)) { post({ collab: 'version', ok: false }); return resolve(false); }
-          if (ws && ws.readyState === 1) ws.send(text);
+          if (ws && ws.readyState === 1 && !sendSnapshot(confirmedXml(), String(label || '').slice(0, 60))) {
+            post({ collab: 'version', ok: false });
+            return resolve(false);
+          }
           resolve(true);
         })();
       });

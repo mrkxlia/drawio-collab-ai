@@ -78,6 +78,19 @@ test('edit_cells: a call with any bad operation is rejected as a whole', () => {
   assert.match(checkEditCells({ ops: [] }, known).errors[0], /non-empty/);
 });
 
+// REVIEW.md (minor, 2026-12-14): not only a list of known bad tags
+test('edit_cells: labels with a link, attributes, closing tags or comments are refused; plain angle brackets pass', () => {
+  const known = new Map();
+  for (const label of ['<a href="https://evil.example">here</a>', '<a>x', '<div title=x>y', 'x</b>', '<!-- hidden -->', '<form action=x>', '<base href=x>']) {
+    const r = checkEditCells({ ops: [{ op: 'add', id: 'n1', style: 'rounded=1;', x: 0, y: 0, label }] }, known);
+    assert.ok(r.errors && /markup or script/.test(r.errors.join()), label);
+  }
+  for (const label of ['List<String>', 'a < b > c', 'x<=y', 'map<k, v>', 'A → B']) {
+    const r = checkEditCells({ ops: [{ op: 'add', id: 'n1', style: 'rounded=1;', x: 0, y: 0, label }] }, new Map());
+    assert.ok(!r.errors, label + ': ' + (r.errors || []).join());
+  }
+});
+
 test('edit_cells: the run limit counts operations of earlier calls', () => {
   const r = checkEditCells({ ops: [{ op: 'add', id: 'n1', style: 'rounded=1;', x: 0, y: 0 }] }, new Map(), 400);
   assert.match(r.errors[0], /at most 400/);
@@ -770,3 +783,29 @@ test('Anthropic adapter: a broken tool input (invalid JSON) is asked again witho
   } finally { await srv.close(); }
 });
 
+
+test('Anthropic adapter: a stream cut off after it started reports the input read so far (R15)', async () => {
+  let started;
+  const begun = new Promise(r => { started = r; });
+  const srv = await fakeServer((r, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('event: message_start\ndata: ' + JSON.stringify({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant',
+      model: 'x', content: [], stop_reason: null, stop_sequence: null,
+      usage: { input_tokens: 1234, output_tokens: 1, cache_read_input_tokens: 50, cache_creation_input_tokens: 7 } } }) + '\n\n');
+    started(); // and nothing more: the stream hangs until it is stopped
+  });
+  process.env.ANTHROPIC_API_KEY = 'sk-test';
+  try {
+    const p = await createClaudeProvider({ AI_BASE_URL: srv.url, AI_MAX_RETRIES: '0' });
+    const ctrl = new AbortController();
+    const pending = p.turn({ system: 'S', tools: TOOLS, messages: [{ role: 'user', content: 'x' }], signal: ctrl.signal }).catch(e => e);
+    await begun;
+    await new Promise(r => setTimeout(r, 100));
+    ctrl.abort();
+    const err = await pending;
+    assert.equal(p.classify(err).code, 'aborted');
+    assert.deepEqual(err.partialUsage, { input: 1234, output: 1, cacheRead: 50, cacheWrite: 7 });
+  } finally {
+    await srv.close();
+  }
+});
