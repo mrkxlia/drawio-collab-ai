@@ -17,6 +17,10 @@
     expired: 'このリンクの有効期限が切れました。新しいリンクを受け取ってください',
     revoked: 'このリンクは無効になりました。新しいリンクを受け取ってください' };
   const setState = s => { $('state').dataset.s = s; $('state').textContent = LABELS[s] || s; };
+  // Behind ALB + Cognito an expired login turns requests into a redirect to
+  // the sign-in page (fetch then fails, measured on AWS 2026-12-15) or a 401.
+  const loginExpired = () => fetch('/api/me', { redirect: 'manual', cache: 'no-store' })
+    .then(r => r.status === 401 || r.type === 'opaqueredirect', () => false);
 
   $('room').textContent = 'ルーム: ' + room;
   const q = (extra = {}) => {
@@ -781,6 +785,7 @@
         toast((AI_ERRORS[b.error] || AI_ERRORS.rate_limited) + (when ? `（$${b.limit}）。${when} から、また使えます` : ''), [], 'warn', 12000);
         return;
       }
+      if (res.status === 401) { toast(LABELS.unauthorized, [], 'warn', 12000); return; }
       if (!res.ok) {
         const b = await res.json().catch(() => ({}));
         const msg = FILE_ERRORS[b.error] ? FILE_ERRORS[b.error] + (b.file ? `（${b.file}）` : '')
@@ -832,8 +837,10 @@
         }
       }
     } catch (err) {
-      if (run && aiRuns.get(run)) setStatus(aiRuns.get(run), err.name === 'AbortError' ? AI_ERRORS.aborted : AI_ERRORS.connection, 'warn');
-      else if (err.name !== 'AbortError') toast(AI_ERRORS.connection, [], 'warn');
+      // not reachable: maybe the login expired (then say so, the request stays in the field)
+      const why = err.name === 'AbortError' ? AI_ERRORS.aborted : (await loginExpired()) ? LABELS.unauthorized : AI_ERRORS.connection;
+      if (run && aiRuns.get(run)) setStatus(aiRuns.get(run), why, 'warn');
+      else if (err.name !== 'AbortError') toast(why, [], 'warn', 12000);
     } finally {
       clearInterval(ticker);
       aiCtrl = null;

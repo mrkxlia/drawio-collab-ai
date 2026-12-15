@@ -128,7 +128,7 @@ AI の提案の線は、ブラウザが図形（アイコンの下のラベル�
 | LiteLLM（1.108.15）越しの Nova と Claude | 実機で確認 |
 | Claude API 直、Claude 5 系、Ollama、Azure Foundry（Claude・GPT） | 未確認（偽のサーバーでのテストのみ） |
 
-- Bedrock（2026-12-05）：`AI_PROVIDER=bedrock AWS_REGION=ap-northeast-1 AI_MODEL=jp.anthropic.claude-sonnet-4-6` で提案・プレビュー・適用まで動きました。同じアカウントでも Claude 5 系（`sonnet-5-5` など）は「not available for this account」で使えないことがあり、Mantle の呼び出し口が使えないこともあります。その場合は使えるモデルの推論プロファイル ID を `AI_MODEL` に指定してください。確認には `aws bedrock list-inference-profiles` が使えます
+- Bedrock（2026-12-05）：`AI_PROVIDER=bedrock AWS_REGION=ap-northeast-1 AI_MODEL=jp.anthropic.claude-sonnet-4-6` で提案・プレビュー・適用まで動きました。同じアカウントでも Claude 5 系（`sonnet-5-5` など）は「not available for this account」で使えないことがあり、Mantle の呼び出し口が使えないこともあります。その場合は使えるモデルの推論プロファイル ID を `AI_MODEL` に指定してください。2026-12-15 に ECS Fargate（ALB＋Cognito 越し）でも Sonnet 4.6 で提案・適用まで動きました（13 秒、約 $0.049）。同じ日に Claude 5 系（Sonnet 5.5・Opus 5.5・Haiku 5.5・Fable 5.2）と Opus 4.8 はまだ「not available for this account」でした。確認には `aws bedrock list-inference-profiles` が使えます
 - Docker イメージには Bedrock 用の AWS SDK（任意の依存）も入ります。不要なら Dockerfile の `npm ci` に `--omit=optional` を付けると小さくなります
 
 ## 関連する文書

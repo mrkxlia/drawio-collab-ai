@@ -2,7 +2,7 @@
 
 方針（[ADR 0020](adr/0020-runtime.md)）：**まず Docker（ホスト 1 台）で動かし、ECS Fargate でも動くように準備しておく**。図の保存先は Docker ホストのローカルと S3 を切り替えられる（[ADR 0006](adr/0006-persistence.md)）。
 
-> **2026-12-06 に AWS（東京）で試した**：S3 の保存先と、ECS Fargate へのこのひな形での配備（ALB と Cognito なし、公開 IP で 1 か所からだけ接続できる構成）。結果は末尾の「実地の確認」。ALB・Cognito・HTTPS を通した確認はまだ。
+> **2026-12-06 に AWS（東京）で試した**：S3 の保存先と、ECS Fargate へのこのひな形での配備（ALB と Cognito なし、公開 IP で 1 か所からだけ接続できる構成）。結果は末尾の「実地の確認」。**2026-12-15** に ALB（HTTPS）＋Cognito の認証を通して確かめた（末尾の「実地の確認（2026-12-15）」）。
 
 ## 前提となる制約（どちらでも同じ）
 
@@ -136,6 +136,7 @@ draw.io の版は `DRAWIO_VERSION` のとおりにイメージに入る（[UPGRA
 | deploymentConfiguration | **minimumHealthyPercent: 0、maximumPercent: 100** | 古いタスクを止めてから新しいタスクを起動する（2 つ同時に動かさない） |
 | オートスケーリング | 使わない | 同上 |
 | ヘルスチェック（ターゲットグループ） | パス `/healthz`、200 | ― |
+| 登録解除の遅延（ターゲットグループの `deregistration_delay.timeout_seconds`） | **5〜30 秒**（既定の 300 秒にしない） | ECS はタスクを止める前に、この時間だけ ALB からの切り離しを待つ。その間、開いている WebSocket は古いタスクにつながったまま（2026-12-15 に実測）。既定のままだと配備のたびに 5 分止まる。接続はクライアントが張り直すので短くてよい |
 | ネットワーク | プライベートサブネット＋NAT（または VPC エンドポイント：ECR・S3・Bedrock・Logs・Secrets Manager） | Bedrock と S3 に出るため |
 
 ### 4. ALB
@@ -167,15 +168,15 @@ Fargate のディスクはタスクを作り直すと消える。
 
 | 項目 | 状態 | メモ |
 |---|---|---|
-| 認証 | 前段に任せる | 共通のパスワードなら Caddy（「外部に公開する」）。人ごとのログインは、ALB の `authenticate-cognito` を前段に置き、`TRUST_ALB_HEADERS=1`、`AWS_REGION`、`ALB_ARN`（必須）を設定すると、ALB が付ける `x-amzn-oidc-data`（ES256 署名、signer＝ALB の ARN）を検証して表示名にします。コードはありますが**未検証**。セッション切れ時の WebSocket の挙動も要実測。Cognito に Entra ID を IdP として登録すれば社員アカウントで入れます |
-| HTTPS | 前段で終端 | アプリ自身は http だけ。Docker では前段に Caddy などを置く（「外部に公開する」。この PC で確認済み）。AWS では ALB で終端（ACM 証明書、未検証）。認証アクションは HTTPS リスナーが必須です |
+| 認証 | 前段に任せる | 共通のパスワードなら Caddy（「外部に公開する」）。人ごとのログインは、ALB の `authenticate-cognito` を前段に置き、`TRUST_ALB_HEADERS=1`、`AWS_REGION`、`ALB_ARN`（必須）を設定すると、ALB が付ける `x-amzn-oidc-data`（ES256 署名、signer＝ALB の ARN）を検証して表示名にします。AWS で確認済み（2026-12-15。ログインの期限切れの挙動も末尾に）。Cognito に Entra ID を IdP として登録すれば社員アカウントで入れます |
+| HTTPS | 前段で終端 | アプリ自身は http だけ。Docker では前段に Caddy などを置く（「外部に公開する」。この PC で確認済み）。AWS では ALB で終端（ACM に取り込んだ自己署名証明書で確認。2026-12-15。本番は ACM の発行した証明書か社内 CA）。認証アクションは HTTPS リスナーが必須です |
 | 権限 | 一部 | `ACCESS_MODE=link` で、編集用／閲覧用リンク（HMAC 鍵）を持つ人だけが開けます。鍵は部屋ごとに固定で期限はなく、無効にするには `ROOM_SECRET` を変える（全部屋のリンクが無効になる）しかありません。利用者ごとの ACL が要るなら、認証（ALB）と組み合わせた部屋ごとのメンバー管理が必要です。WebSocket の Origin 検査と、部屋作成 API の同一オリジン検査は実装済み |
 | 保存先 | 対応 | `STORAGE=file`（Docker ホストのローカル）と `STORAGE=s3`（図と版の履歴を S3 に）を切り替え。S3 は本物の S3 で確認済み（この PC から、と ECS Fargate から。2026-12-06）。配備の手順は [docs/DEPLOY.md](DEPLOY.md) |
 | 冗長化 | 未 | 1 プロセス（ECS でも 1 タスク、配備は古いタスクを止めてから）で動かします（[docs/DEPLOY.md](DEPLOY.md)）。ルームの状態はプロセスのメモリ上にあります（op ログで再起動からは復旧）。複数台にするなら、ルーム単位のスティッキー振り分けか Redis 等が必要です |
 | 消失範囲 | 対応 | 連番を振った op は中継と同時に `DATA_DIR/oplog/` に追記し、再起動時に復元します（09 でテスト）。追記は中継を待たないため、落ちる直前の数ミリ秒分は失われ得ます。op ログ・AI のチャット・監査ログは `STORAGE=s3` でも `DATA_DIR` に置くので、Docker では永続ボリューム、ECS Fargate では EFS か、消えてよい前提での運用が必要です（[ADR 0020](adr/0020-runtime.md)、未決定） |
 | draw.io の更新 | 運用 | draw.io は 2026 年にも格納型 XSS の CVE が出ています。リアルタイム同期では細工した図形が全員に即座に届くので、最新版への追従が前提です。`npm run check-updates` が今の版に該当するセキュリティ勧告を判定し、`npm run upgrade-drawio` で取得からテストまでを通しで行います（docs/UPGRADE.md）。新しい版の通知は、定期実行に登録しない限り自動では来ません（Dependabot は未設定） |
 | 監査ログ | 一部 | AI の利用（誰が・何を頼み・適用したか）は `DATA_DIR/audit/` に記録します。図の編集そのものは、op ログがスナップショット保存のたびに切り詰められるので監査には使えません。誰がいつ編集したかを残すなら別途記録が必要です |
-| AI | 一部 | Bedrock の Claude Sonnet 4.6 では実機で動作を確認しました（AWS 構成図の新規作成と追記、各 10〜90 秒。pptx・PDF・画像からの描き起こし、各 20〜60 秒）。Office ファイルの読み取りは python-pptx と LibreOffice が書いたファイルで確認しました。PowerPoint や Excel 本体で作った複雑なファイル（SmartArt・図形の回転・結合セル・数式の結果）は未確認です。Claude API 直・Claude 5 系・Azure OpenAI・Ollama は未確認です（テストは台本で動くモデルと偽のサーバーで実施）。提案の品質の体系的な評価と、ALB 越しの SSE（ストリーミング）の実測もまだです |
+| AI | 一部 | Bedrock の Claude Sonnet 4.6 では実機で動作を確認しました（AWS 構成図の新規作成と追記、各 10〜90 秒。pptx・PDF・画像からの描き起こし、各 20〜60 秒）。Office ファイルの読み取りは python-pptx と LibreOffice が書いたファイルで確認しました。PowerPoint や Excel 本体で作った複雑なファイル（SmartArt・図形の回転・結合セル・数式の結果）は未確認です。ALB 越しの SSE（ストリーミング）も確認しました（2026-12-15、13 秒で提案）。Claude API 直・Azure OpenAI・Ollama は未確認です。Bedrock の Claude 5 系・Opus 4.8 は、このアカウントでは「not available for this account」で使えませんでした（2026-12-15。アカウント側の利用申請が要る）。提案の品質の体系的な評価もまだです |
 | 容量 | 未計測 | 1 プロセスで何人・何図形まで耐えるかは未計測です |
 
 ## 実地の確認（2026-12-06、東京リージョン）
@@ -190,3 +191,19 @@ Fargate のディスクはタスクを作り直すと消える。
 | 配備のやり直し（`--force-new-deployment`、最小 0%・最大 100%） | 古いタスクが止まってから新しいタスクが正常になるまで 88 秒。新しいタスクでも図（9 図形）と版の履歴 3 件は S3 から戻った。AI のチャットは消えた（`DATA_DIR` がタスクのディスクのため。想定どおり） |
 
 テストで作ったもの（名前は `drawio-collab-test`、タグ `project=drawio-collab-test`）：S3 バケット、ECR リポジトリ、ECS クラスター・サービス（台数 0 で停止中）・タスク定義、CloudWatch Logs のロググループ（7 日で消える）、IAM ロール 2 つ、セキュリティグループ。
+
+## 実地の確認（2026-12-15、東京リージョン。REVIEW B9）
+
+構成：ALB（HTTPS。ACM に取り込んだ自己署名証明書）→ `authenticate-cognito`（Cognito のユーザープール、ホストされたログイン画面、セッション 180 秒）→ ECS Fargate（1 vCPU・2GB、`TRUST_ALB_HEADERS=1`、`ACCESS_MODE=link`、`STORAGE=s3`、`AI_PROVIDER=bedrock`、`AI_AUDIT_STDOUT=1`）。ブラウザ（Chrome）を Playwright で操作して確かめ、終わったあと全部消した。
+
+| 確かめたこと | 結果 |
+|---|---|
+| ログイン | ALB が Cognito のログイン画面へ送り、ログイン後に戻る。`/api/me` も参加者一覧も Cognito の `name`（「aliceさん」）。入口の名前欄に入れた名前は使われない（ALB の署名付きヘッダーが優先） |
+| 同時編集（2 人、それぞれログイン） | 届いた |
+| AI（Bedrock の Claude Sonnet 4.6、ALB 越しの SSE） | 13 秒で提案（追加 8）、料金は約 $0.049（約 8 円）と表示、適用すると相手に届いた。CloudWatch Logs に `AUDIT`（依頼と「適用した」。利用者は Cognito の `sub` と名前） |
+| ログインの期限（ALB のセッション）が切れたとき、開いている WebSocket | **切れずに、編集も届き続ける** |
+| 期限切れのあとの普通のリクエスト（`/api/me`、AI の依頼） | ALB が Cognito へリダイレクトする（`fetch` は失敗）。AI の依頼は「AI に接続できませんでした」としか出なかったので、「ログインの有効期限が切れました」と出すように直した（E2E 09 で模擬） |
+| 期限切れのあとに接続が切れたとき（タスクを止めた） | 切れてから 2 秒で「ログインの有効期限が切れました。ページを再読み込みしてください」。再読み込みすると、Cognito のログインがまだ有効なのでフォームなしで入り直し、図は S3 から戻った |
+| タスクの停止 | 既定の登録解除の遅延（300 秒）では、停止を指示してから 4 分以上、古い接続が動き続けた。5 秒にすると 30 秒で切れた。停止時の保存は時間内に終わった（`shutting down` のあと、上限の超過なし） |
+
+まだのこと：Cognito に Entra ID をつないだ確認、グループ（`cognito:groups`）が ALB のヘッダーに入るかの確認、ACM が発行した証明書と独自ドメインでの確認。

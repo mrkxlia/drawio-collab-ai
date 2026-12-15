@@ -83,6 +83,7 @@ if (ai.enabled && DRAWIO_VERSION && catalogVersion() && catalogVersion().replace
 }
 let refuseUntil = 0; // test hook: simulate an outage
 let denyUntil = 0;   // test hook: simulate an expired login session
+let denyRedirect = false; // (answered with a redirect to the sign-in page, as by the ALB)
 
 // a dropped room's unsaved edits leave the process-wide total
 function dropRoom(id, room) {
@@ -347,6 +348,10 @@ function uploadSlot(who) {
 
 async function api(req, res, p, url) {
   const id = await identify(req, url);
+  if (!id && denyRedirect && Date.now() < denyUntil) {
+    // test hook: like ALB + Cognito, an expired login is sent to the sign-in page
+    res.writeHead(302, { Location: 'https://signin.invalid/login' }); return res.end();
+  }
   if (p === '/api/me') return id ? json(res, 200, { name: id.name }) : json(res, 401, {});
   if (!id) return json(res, 401, { error: 'unauthorized' });
   if (p === '/api/config') return json(res, 200, { access: access.mode, ai: ai.config() });
@@ -701,6 +706,7 @@ async function testHook(p, url, res, req) {
   } else if (p === '/__test/deny') {
     // authentication fails for ms (an expired login session)
     denyUntil = Date.now() + Number(url.searchParams.get('ms') || 0);
+    denyRedirect = url.searchParams.get('redirect') === '1';
   } else if (p === '/__test/kill') {
     // crash: drop all rooms without saving (the op log is kept)
     for (const r of rooms.values()) { r.dead = true; clearTimeout(r.saveTimer); r.saveTimer = null;

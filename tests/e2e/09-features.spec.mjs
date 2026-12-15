@@ -214,6 +214,23 @@ test('an expired login session is shown, and the tab recovers after login', asyn
   await closeAll([A]);
 });
 
+// REVIEW.md B9 (measured on AWS 2026-12-15): behind ALB + Cognito an expired
+// login turns an AI request into a redirect to the sign-in page (fetch fails)
+test('an AI request after the login expired says so (redirect or 401); the request stays', async ({ browser, request }) => {
+  const A = await openUser(browser, uniqueRoom('expired-ai'), 'alice');
+  await A.page.click('#aiBtn');
+  for (const how of ['redirect=1', 'redirect=0']) {
+    await testHook(request, `/__test/deny?ms=6000&${how}`);
+    await A.page.fill('#aiInput', '構成図を描いて');
+    await A.page.press('#aiInput', 'Control+Enter');
+    await expect(A.page.locator('#toasts')).toContainText('ログインの有効期限が切れました', { timeout: 10_000 });
+    await expect(A.page.locator('#aiInput')).toHaveValue('構成図を描いて');
+    await A.page.evaluate(() => document.getElementById('toasts').replaceChildren());
+    await testHook(request, '/__test/deny?ms=0');
+  }
+  await closeAll([A]);
+});
+
 test('an unused tab disconnects and catches up when used again', async ({ browser, request }) => {
   const room = uniqueRoom('idle');
   const A = await openUser(browser, room, 'alice');
