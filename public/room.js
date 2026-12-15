@@ -964,9 +964,22 @@
   }
   $('aiAttach').onclick = () => $('aiFile').click();
   $('aiFile').onchange = () => { addAiFiles($('aiFile').files); $('aiFile').value = ''; };
-  $('aiInput').addEventListener('paste', e => {
+  // A long text pasted into the request box (a summary copied from Copilot
+  // Notebooks, a few pages of a document) becomes a text attachment: the
+  // request stays short (4,000 characters at most), and the text is read as
+  // data, like an attached .md file (docs/COPILOT-NOTEBOOK.md).
+  const LONG_PASTE_CHARS = 1500;
+  let pastedCount = 0;
+  $('aiInput').addEventListener('paste', async e => {
     const files = e.clipboardData && e.clipboardData.files;
-    if (files && files.length) { e.preventDefault(); addAiFiles(files); }
+    if (files && files.length) { e.preventDefault(); addAiFiles(files); return; }
+    const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+    if (text.length < LONG_PASTE_CHARS) return;
+    e.preventDefault();
+    const name = ++pastedCount === 1 ? '貼り付けた文章.md' : `貼り付けた文章-${pastedCount}.md`;
+    const before = aiFiles.length;
+    await addAiFiles([new File([text], name, { type: 'text/markdown' })]);
+    if (aiFiles.length > before) toast(`長い文章（${text.length.toLocaleString()} 文字）を資料として添付しました。依頼は入力欄に書いてください`);
   });
   const aiPanel = $('ai');
   aiPanel.addEventListener('dragover', e => {
