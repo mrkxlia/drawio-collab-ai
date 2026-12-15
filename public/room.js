@@ -967,10 +967,11 @@
   $('aiAttach').onclick = () => $('aiFile').click();
   $('aiFile').onchange = () => { addAiFiles($('aiFile').files); $('aiFile').value = ''; };
   // A long text pasted into the request box (a summary copied from Copilot
-  // Notebooks, a few pages of a document) becomes a text attachment: the
-  // request stays short (4,000 characters at most), and the text is read as
-  // data, like an attached .md file (docs/COPILOT-NOTEBOOK.md).
+  // Notebooks, a few pages of a document) becomes a text attachment, however
+  // long a request may be (AI_PROMPT_MAX_CHARS): it is read as data, used for
+  // this request only, and not shown in everybody's chat (docs/COPILOT-NOTEBOOK.md).
   const LONG_PASTE_CHARS = 1500;
+  const ATTACHED_TEXT_MAX = 100_000; // what the server reads of one text file (attachments.mjs)
   let pastedCount = 0;
   $('aiInput').addEventListener('paste', async e => {
     const files = e.clipboardData && e.clipboardData.files;
@@ -981,7 +982,10 @@
     const name = ++pastedCount === 1 ? '貼り付けた文章.md' : `貼り付けた文章-${pastedCount}.md`;
     const before = aiFiles.length;
     await addAiFiles([new File([text], name, { type: 'text/markdown' })]);
-    if (aiFiles.length > before) toast(`長い文章（${text.length.toLocaleString()} 文字）を資料として添付しました。依頼は入力欄に書いてください`);
+    if (aiFiles.length <= before) return;
+    if (text.length > ATTACHED_TEXT_MAX) {
+      toast(`長い文章（${text.length.toLocaleString()} 文字）を資料として添付しました。AI が読むのは最初の ${ATTACHED_TEXT_MAX.toLocaleString()} 文字までです`, [], 'warn', 10000);
+    } else toast(`長い文章（${text.length.toLocaleString()} 文字）を資料として添付しました。依頼は入力欄に書いてください`);
   });
   const aiPanel = $('ai');
   aiPanel.addEventListener('dragover', e => {

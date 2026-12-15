@@ -366,6 +366,7 @@ test('one run per room, stop, viewers, other origins; the API key never reaches 
 
   const cfg = await (await request.get(`${BASE}/api/config`)).json();
   expect(cfg.ai).toEqual({ enabled: true, provider: 'mock', model: 'mock', priced: true, jpyPerUsd: 150, confirmUsd: 0.3,
+    promptMax: 4000, // AI_PROMPT_MAX_CHARS
     files: { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true, office: false, image: true },
     // the built-in preset requests (ADR 0024)
     presets: expect.any(Array) });
