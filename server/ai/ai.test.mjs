@@ -554,7 +554,7 @@ test('edit_cells: a label with the two characters \\ and n gets a line break (gp
 });
 
 // ---------- cost before sending (estimate) ----------
-import { estimateTokens } from './index.mjs';
+import { estimateTokens, promptMaxOf } from './index.mjs';
 
 test('estimate: tokens from the content (PDF pages, images, CJK text) and the exact count on the Claude API', async () => {
   const pdf = fixture('arch.pdf');
@@ -808,4 +808,19 @@ test('Anthropic adapter: a stream cut off after it started reports the input rea
   } finally {
     await srv.close();
   }
+});
+
+test('AI_PROMPT_MAX_CHARS: the longest request, 4,000 to 100,000 (4,000 when unset or out of range)', async () => {
+  const logs = [];
+  assert.equal(promptMaxOf(undefined), 4000);
+  assert.equal(promptMaxOf(''), 4000);
+  assert.equal(promptMaxOf('20000'), 20000);
+  assert.equal(promptMaxOf('100000'), 100000);
+  for (const v of ['1000', '100001', 'abc']) assert.equal(promptMaxOf(v, m => logs.push(m)), 4000);
+  assert.equal(logs.length, 3);
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), 'ai-test-'));
+  const ai = await createAi({ AI_PROVIDER: 'mock', AI_PROMPT_MAX_CHARS: '20000' }, { dataDir, testHooks: true });
+  assert.equal(ai.config().promptMax, 20000);
+  const plain = await createAi({ AI_PROVIDER: 'mock' }, { dataDir, testHooks: true });
+  assert.equal(plain.config().promptMax, 4000);
 });

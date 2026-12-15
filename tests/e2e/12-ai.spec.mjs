@@ -366,6 +366,7 @@ test('one run per room, stop, viewers, other origins; the API key never reaches 
 
   const cfg = await (await request.get(`${BASE}/api/config`)).json();
   expect(cfg.ai).toEqual({ enabled: true, provider: 'mock', model: 'mock', priced: true, jpyPerUsd: 150, confirmUsd: 0.3,
+    promptMax: 4000, // AI_PROMPT_MAX_CHARS
     files: { max: 5, totalBytes: 20 * 1024 * 1024, imageBytes: 3.75 * 1024 * 1024, pdf: true, office: false, image: true },
     // the built-in preset requests (ADR 0024)
     presets: expect.any(Array) });
@@ -450,6 +451,21 @@ test('attached documents: Office files are read on the server, images are shrunk
   });
   await expect(chips).toHaveCount(2);
   await expect(chips.nth(1)).toContainText('image.png');
+  // a long pasted text (a summary copied from Copilot Notebooks) is attached as a .md file;
+  // a short one is left to the browser, so it goes into the request box as usual
+  const pasteText = text => A.page.evaluate(t => {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', t);
+    const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    document.getElementById('aiInput').dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }, text);
+  expect(await pasteText('ALB の後ろに EC2 を 2 台')).toBe(false);
+  await expect(chips).toHaveCount(2);
+  expect(await pasteText('## 図の材料\n' + '- 利用者 → ALB → EC2（AZ-a・AZ-c）\n'.repeat(60))).toBe(true);
+  await expect(chips).toHaveCount(3);
+  await expect(chips.nth(2)).toContainText('貼り付けた文章.md');
+  await expect(A.page.locator('#toasts')).toContainText('資料として添付しました');
 
   // the audit log has the files' names, kinds, sizes and hashes (not their content)
   const runId = await lastRun(B).getAttribute('data-run');

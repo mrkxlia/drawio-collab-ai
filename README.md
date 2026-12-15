@@ -85,6 +85,7 @@ Caddy を使った設定例は [docs/DEPLOY.md](docs/DEPLOY.md#外部に公開�
 | draw.io や依存パッケージの更新 | [docs/UPGRADE.md](docs/UPGRADE.md) |
 | 仕組み、ファイルの役割、既知の制限 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | テストの流し方と内容 | [docs/TESTING.md](docs/TESTING.md) |
+| Copilot Notebooks の資料から図を作る、MCP を使うか | [docs/COPILOT-NOTEBOOK.md](docs/COPILOT-NOTEBOOK.md) |
 | 設計判断の理由 | [docs/adr/](docs/adr/README.md) |
 | レビューの指摘と対応状況 | [docs/REVIEW.md](docs/REVIEW.md) |
 

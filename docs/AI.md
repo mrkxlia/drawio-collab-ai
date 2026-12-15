@@ -26,7 +26,7 @@
 | Google Gemini | `AI_PROVIDER=gemini`、`AI_API_KEY=...`、`AI_MODEL=...` |
 | Ollama・LiteLLM など OpenAI 互換 | `AI_PROVIDER=openai`、`AI_BASE_URL=http://localhost:11434/v1`、`AI_MODEL=...` |
 
-Docker では、`.env` に書くだけで渡るのは `ANTHROPIC_API_KEY`、`AI_PROVIDER`、`AI_MODEL`、`AI_API_KEY`、`AI_FOUNDRY_RESOURCE`、`AI_BASE_URL`、`AI_EFFORT`、`AI_PRICE` と、1 日の上限です。ほかの変数は `docker-compose.yml` の `environment` に足します。コンテナの中の `localhost` はコンテナ自身なので、ホストで動く Ollama などには別のアドレスを指定します。
+Docker では、`.env` に書くだけで渡るのは `ANTHROPIC_API_KEY`、`AI_PROVIDER`、`AI_MODEL`、`AI_API_KEY`、`AI_FOUNDRY_RESOURCE`、`AI_BASE_URL`、`AI_EFFORT`、`AI_PRICE`、`AI_PROMPT_MAX_CHARS`（依頼文の最大の文字数、既定 4,000）と、1 日の上限です。ほかの変数は `docker-compose.yml` の `environment` に足します。コンテナの中の `localhost` はコンテナ自身なので、ホストで動く Ollama などには別のアドレスを指定します。
 
 ほかの接続先と細かい設定は [CONFIGURATION.md](CONFIGURATION.md#ai接続先とモデル) にあります。実機で確かめた組み合わせは[下の表](#モデルごとの確認状況)です。
 
@@ -65,7 +65,7 @@ AI_PRICE=入力,出力,キャッシュ書き込み,キャッシュ読み込み
 
 ## 資料を渡す
 
-「📎 資料」ボタン、ドラッグ＆ドロップ、画像の貼り付け（Ctrl+V）で、5 個・合計 20MB まで添付できます。手順や比較などの文章の資料も、フローチャート・関係図・表など合う形の図にします。
+「📎 資料」ボタン、ドラッグ＆ドロップ、画像の貼り付け（Ctrl+V）で、5 個・合計 20MB まで添付できます。1,500 文字以上の文章を入力欄に貼り付けると、依頼文ではなく資料（`貼り付けた文章.md`）として添付します（依頼文の上限を `AI_PROMPT_MAX_CHARS` で上げていても同じ。AI が読むのは 1 ファイル 10 万文字まで。Copilot Notebooks のまとめを渡すときなど。[COPILOT-NOTEBOOK.md](COPILOT-NOTEBOOK.md)）。手順や比較などの文章の資料も、フローチャート・関係図・表など合う形の図にします。
 
 | 種類 | 読み方 |
 |---|---|

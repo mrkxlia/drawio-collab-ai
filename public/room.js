@@ -327,6 +327,7 @@
   let aiFiles = []; // { name, bytes, data (base64) }
   let aiPriced = false, aiJpyPerUsd = null, aiConfirmUsd = 0.3; // from /api/config
   let aiPresets = [], aiAdminInstructions = null; // ADR 0024
+  let aiPromptMax = 4000; // the longest request (AI_PROMPT_MAX_CHARS)
 
   try {
     const cfg = await fetch('/api/config', { cache: 'no-store' }).then(r => r.json());
@@ -339,6 +340,7 @@
       aiJpyPerUsd = cfg.ai.jpyPerUsd || null;
       if (typeof cfg.ai.confirmUsd === 'number') aiConfirmUsd = cfg.ai.confirmUsd;
       if (Array.isArray(cfg.ai.presets)) aiPresets = cfg.ai.presets;
+      if (typeof cfg.ai.promptMax === 'number') { aiPromptMax = cfg.ai.promptMax; $('aiInput').maxLength = aiPromptMax; }
       if (!view) $('aiInstr').hidden = false;
     }
   } catch { /* no AI */ }
@@ -649,7 +651,7 @@
     const label = (window.prompt('定型の名前', prompt.slice(0, 20)) || '').trim().slice(0, 40);
     if (!label) return;
     const list = myPresets().filter(p => p.label !== label);
-    list.push({ label, prompt: prompt.slice(0, 4000) });
+    list.push({ label, prompt: prompt.slice(0, aiPromptMax) });
     try { localStorage.setItem(PRESET_KEY, JSON.stringify(list.slice(-30))); } catch { toast('保存できませんでした', [], 'warn'); return; }
     renderPresets();
     toast(`定型「${label}」を保存しました（このブラウザだけ）`);
@@ -964,9 +966,26 @@
   }
   $('aiAttach').onclick = () => $('aiFile').click();
   $('aiFile').onchange = () => { addAiFiles($('aiFile').files); $('aiFile').value = ''; };
-  $('aiInput').addEventListener('paste', e => {
+  // A long text pasted into the request box (a summary copied from Copilot
+  // Notebooks, a few pages of a document) becomes a text attachment, however
+  // long a request may be (AI_PROMPT_MAX_CHARS): it is read as data, used for
+  // this request only, and not shown in everybody's chat (docs/COPILOT-NOTEBOOK.md).
+  const LONG_PASTE_CHARS = 1500;
+  const ATTACHED_TEXT_MAX = 100_000; // what the server reads of one text file (attachments.mjs)
+  let pastedCount = 0;
+  $('aiInput').addEventListener('paste', async e => {
     const files = e.clipboardData && e.clipboardData.files;
-    if (files && files.length) { e.preventDefault(); addAiFiles(files); }
+    if (files && files.length) { e.preventDefault(); addAiFiles(files); return; }
+    const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+    if (text.length < LONG_PASTE_CHARS) return;
+    e.preventDefault();
+    const name = ++pastedCount === 1 ? '貼り付けた文章.md' : `貼り付けた文章-${pastedCount}.md`;
+    const before = aiFiles.length;
+    await addAiFiles([new File([text], name, { type: 'text/markdown' })]);
+    if (aiFiles.length <= before) return;
+    if (text.length > ATTACHED_TEXT_MAX) {
+      toast(`長い文章（${text.length.toLocaleString()} 文字）を資料として添付しました。AI が読むのは最初の ${ATTACHED_TEXT_MAX.toLocaleString()} 文字までです`, [], 'warn', 10000);
+    } else toast(`長い文章（${text.length.toLocaleString()} 文字）を資料として添付しました。依頼は入力欄に書いてください`);
   });
   const aiPanel = $('ai');
   aiPanel.addEventListener('dragover', e => {
