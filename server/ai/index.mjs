@@ -88,6 +88,10 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   }
 
   const maxSteps = Number(env.AI_MAX_STEPS || MAX_STEPS_DEFAULT);
+  // the longest request text (AI_PROMPT_MAX_CHARS, 4,000 to 100,000; 4,000 by default).
+  // Long documents go better as attachments: they are read as data, used for
+  // one request only, and not shown in everybody's chat (docs/COPILOT-NOTEBOOK.md)
+  const promptMax = promptMaxOf(env.AI_PROMPT_MAX_CHARS, log);
   const auditPrompts = env.AI_AUDIT_PROMPTS !== '0';
   const busy = new Map();  // room -> run id being generated (one at a time per room)
   const runs = new Map();  // run id -> { room, token, name, sid, prompt, state, time }
@@ -159,7 +163,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
   // ---------- request checks ----------
   function checkRequest(b) {
     if (!b || typeof b !== 'object') return 'bad body';
-    if (typeof b.prompt !== 'string' || !b.prompt.trim() || b.prompt.length > 4000) return 'prompt must be 1-4000 characters';
+    if (typeof b.prompt !== 'string' || !b.prompt.trim() || b.prompt.length > promptMax) return `prompt must be 1-${promptMax} characters`;
     const c = b.context;
     if (!c || typeof c !== 'object') return 'context missing';
     if (typeof c.text !== 'string' || c.text.length > 800_000) return 'diagram too large';
@@ -544,6 +548,7 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
       // the browser shows tokens and the estimated cost (priced: whether a list price is known)
       priced: !!price.price, ...(jpyPerUsd ? { jpyPerUsd } : {}),
       confirmUsd: Number(env.AI_CONFIRM_USD ?? 0.3),
+      promptMax,
       presets: admin.presets, // preset requests (ADR 0024)
       // what the browser may attach (checked again here)
       files: provider ? { max: LIMITS.files, totalBytes: LIMITS.totalBytes, imageBytes: LIMITS.imageBytes,
@@ -586,6 +591,16 @@ export async function createAi(env, { dataDir, log = () => {}, testHooks = false
 // tools (about 3,000), text (CJK about one token per character, else about
 // 3.5 characters per token), a PDF page about 1,800 (Claude reads its text
 // and an image of it; 51 pages measured 93k), an image about 1,600.
+export const PROMPT_MAX_DEFAULT = 4000, PROMPT_MAX_LIMIT = 100_000;
+// AI_PROMPT_MAX_CHARS -> the longest request text; out of range or not a number -> the default
+export function promptMaxOf(v, log = () => {}) {
+  if (v == null || v === '') return PROMPT_MAX_DEFAULT;
+  const n = Math.floor(Number(v));
+  if (Number.isFinite(n) && n >= PROMPT_MAX_DEFAULT && n <= PROMPT_MAX_LIMIT) return n;
+  log(`AI_PROMPT_MAX_CHARS: expected a number from ${PROMPT_MAX_DEFAULT} to ${PROMPT_MAX_LIMIT}; ${PROMPT_MAX_DEFAULT} is used`);
+  return PROMPT_MAX_DEFAULT;
+}
+
 export function estimateTokens(messages, meta = [], raw = []) {
   let t = 3000;
   const text = s => {

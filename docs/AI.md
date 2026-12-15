@@ -26,7 +26,7 @@
 | Google Gemini | `AI_PROVIDER=gemini`、`AI_API_KEY=...`、`AI_MODEL=...` |
 | Ollama・LiteLLM など OpenAI 互換 | `AI_PROVIDER=openai`、`AI_BASE_URL=http://localhost:11434/v1`、`AI_MODEL=...` |
 
-Docker では、`.env` に書くだけで渡るのは `ANTHROPIC_API_KEY`、`AI_PROVIDER`、`AI_MODEL`、`AI_API_KEY`、`AI_FOUNDRY_RESOURCE`、`AI_BASE_URL`、`AI_EFFORT`、`AI_PRICE` と、1 日の上限です。ほかの変数は `docker-compose.yml` の `environment` に足します。コンテナの中の `localhost` はコンテナ自身なので、ホストで動く Ollama などには別のアドレスを指定します。
+Docker では、`.env` に書くだけで渡るのは `ANTHROPIC_API_KEY`、`AI_PROVIDER`、`AI_MODEL`、`AI_API_KEY`、`AI_FOUNDRY_RESOURCE`、`AI_BASE_URL`、`AI_EFFORT`、`AI_PRICE`、`AI_PROMPT_MAX_CHARS`（依頼文の最大の文字数、既定 4,000）と、1 日の上限です。ほかの変数は `docker-compose.yml` の `environment` に足します。コンテナの中の `localhost` はコンテナ自身なので、ホストで動く Ollama などには別のアドレスを指定します。
 
 ほかの接続先と細かい設定は [CONFIGURATION.md](CONFIGURATION.md#ai接続先とモデル) にあります。実機で確かめた組み合わせは[下の表](#モデルごとの確認状況)です。
 

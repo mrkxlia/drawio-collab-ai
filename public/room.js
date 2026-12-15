@@ -327,6 +327,7 @@
   let aiFiles = []; // { name, bytes, data (base64) }
   let aiPriced = false, aiJpyPerUsd = null, aiConfirmUsd = 0.3; // from /api/config
   let aiPresets = [], aiAdminInstructions = null; // ADR 0024
+  let aiPromptMax = 4000; // the longest request (AI_PROMPT_MAX_CHARS)
 
   try {
     const cfg = await fetch('/api/config', { cache: 'no-store' }).then(r => r.json());
@@ -339,6 +340,7 @@
       aiJpyPerUsd = cfg.ai.jpyPerUsd || null;
       if (typeof cfg.ai.confirmUsd === 'number') aiConfirmUsd = cfg.ai.confirmUsd;
       if (Array.isArray(cfg.ai.presets)) aiPresets = cfg.ai.presets;
+      if (typeof cfg.ai.promptMax === 'number') { aiPromptMax = cfg.ai.promptMax; $('aiInput').maxLength = aiPromptMax; }
       if (!view) $('aiInstr').hidden = false;
     }
   } catch { /* no AI */ }
@@ -649,7 +651,7 @@
     const label = (window.prompt('定型の名前', prompt.slice(0, 20)) || '').trim().slice(0, 40);
     if (!label) return;
     const list = myPresets().filter(p => p.label !== label);
-    list.push({ label, prompt: prompt.slice(0, 4000) });
+    list.push({ label, prompt: prompt.slice(0, aiPromptMax) });
     try { localStorage.setItem(PRESET_KEY, JSON.stringify(list.slice(-30))); } catch { toast('保存できませんでした', [], 'warn'); return; }
     renderPresets();
     toast(`定型「${label}」を保存しました（このブラウザだけ）`);
