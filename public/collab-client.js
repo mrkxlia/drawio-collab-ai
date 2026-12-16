@@ -1294,6 +1294,44 @@
       return true;
     };
 
+    // ---------- Mermaid ----------
+    // Turns Mermaid text (e.g. a block in a summary copied from Copilot) into
+    // editable draw.io shapes with draw.io's own converter, the one behind
+    // Arrange > Insert > Mermaid (docs/adr/0029). No AI. It is one local edit,
+    // synced like any other, and Ctrl+Z undoes it. Resolves to
+    // { ok, cells } or { ok: false, error }.
+    api.insertMermaid = function (text) {
+      return new Promise(function (resolve) {
+        var fail = function (e) { resolve({ ok: false, error: String((e && e.message) || e || 'error') }); };
+        if (!ready || api.viewOnly || !graph.isEnabled()) return resolve({ ok: false, error: 'not_editable' });
+        if (typeof ui.loadMermaid !== 'function' || typeof ui.parseMermaidDiagram !== 'function') return fail('unsupported');
+        ui.loadMermaid(function () {
+          if (!EditorUi.isMermaidSupported()) return fail('unsupported');
+          var version = EditorUi.getInsertMermaidVersion();
+          ui.parseMermaidDiagram(text, null, function (xml) {
+            try {
+              if (!ready || !graph.isEnabled()) return resolve({ ok: false, error: 'not_editable' });
+              var wrapped = mxMermaidToDrawio.wrapGroup(xml, text, EditorUi.getInsertMermaidConfig(),
+                version != null ? { version: version } : null);
+              var pt = graph.getFreeInsertPoint();
+              var cells = null;
+              graph.getModel().beginUpdate();
+              try {
+                cells = ui.importXml(ui.addMermaidTooltip(wrapped), Math.max(pt.x, 20), Math.max(pt.y, 20),
+                  true, null, null, ui.getConvertedDiagramStyles());
+                if (cells && cells.length) graph.setSelectionCells(cells);
+              } finally {
+                graph.getModel().endUpdate();
+              }
+              if (graph.getSelectionCell()) graph.scrollCellToVisible(graph.getSelectionCell());
+              flushLocal();
+              resolve({ ok: true, cells: cells ? cells.length : 0 });
+            } catch (e) { fail(e); }
+          }, fail, null, version);
+        }, fail);
+      });
+    };
+
     // ---------- test / debugging API ----------
     // Canonical form of the whole document for convergence checks.
     api.canonical = function () { return canonicalOf(ui.pages, readAttrs(ui.fileNode)); };

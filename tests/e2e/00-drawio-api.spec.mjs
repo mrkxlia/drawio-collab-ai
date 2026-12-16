@@ -29,6 +29,11 @@ const API = {
   // edge routing (collab-route.js): drawn paths, and waypoints drawn as segments
   'mxGraphView.prototype.getState': 'function', 'mxEdgeStyle.SegmentConnector': 'function', 'mxEdgeStyle.OrthConnector': 'function',
   'mxUtils.getSizeForString': 'function',
+  // Mermaid to shapes (collab-client.js insertMermaid, ADR 0029); mxMermaidToDrawio itself loads on first use (19-mermaid)
+  'EditorUi.prototype.loadMermaid': 'function', 'EditorUi.prototype.parseMermaidDiagram': 'function',
+  'EditorUi.isMermaidSupported': 'function', 'EditorUi.getInsertMermaidVersion': 'function', 'EditorUi.getInsertMermaidConfig': 'function',
+  'EditorUi.prototype.addMermaidTooltip': 'function', 'EditorUi.prototype.importXml': 'function',
+  'EditorUi.prototype.getConvertedDiagramStyles': 'function', 'Graph.prototype.getFreeInsertPoint': 'function',
   // the sidebar (scripts/build-shapes.mjs)
   'Sidebar.prototype.createItem': 'function',
 };

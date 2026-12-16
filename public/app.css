@@ -143,3 +143,5 @@ dialog h2 { margin-top: 0; font-size: 16px; }
 #aiInstrAdmin { white-space: pre-wrap; max-height: 8em; overflow: auto; }
 #aiForm .ai-presets { margin: 0 0 6px; }
 #aiForm .ai-presets select { flex: 1; min-width: 0; }
+#mermaidText { width: 100%; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+#mermaidDialog .row { display: flex; justify-content: flex-end; gap: 8px; }

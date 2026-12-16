@@ -966,6 +966,58 @@
   }
   $('aiAttach').onclick = () => $('aiFile').click();
   $('aiFile').onchange = () => { addAiFiles($('aiFile').files); $('aiFile').value = ''; };
+  // ---------- Mermaid to shapes (ADR 0029) ----------
+  // A summary copied from Copilot Notebooks often has a diagram in Mermaid.
+  // draw.io's own converter turns it into editable shapes, without the AI
+  // (as tldraw and Excalidraw do with a pasted Mermaid text).
+  const MERMAID_TYPES = /^(flowchart|graph|sequenceDiagram|classDiagram|classDiagram-v2|stateDiagram|stateDiagram-v2|erDiagram|gantt|pie|mindmap|journey|gitGraph|timeline|quadrantChart|requirementDiagram|C4Context|C4Container|C4Component|C4Dynamic|C4Deployment|sankey|sankey-beta|xychart|xychart-beta|block|block-beta|packet|packet-beta|architecture|architecture-beta|kanban|treemap|treemap-beta|radar|radar-beta)\b/;
+  const MERMAID_MAX_BLOCKS = 5;
+  // The Mermaid diagrams in a text: its ```mermaid blocks, or the whole text
+  // when it is one diagram (after an optional --- front matter --- and %% comments).
+  function mermaidBlocks(text) {
+    text = String(text || '').replace(/\r\n?/g, '\n');
+    const out = [];
+    const fence = /(^|\n)[ \t]*(```|~~~)[ \t]*mermaid[^\n]*\n([\s\S]*?)\n[ \t]*\2/gi;
+    let m;
+    while ((m = fence.exec(text)) && out.length < MERMAID_MAX_BLOCKS) if (m[3].trim()) out.push(m[3].trim());
+    if (out.length) return out;
+    const body = text.trim().replace(/^---\n[\s\S]*?\n---\n/, '').split('\n')
+      .map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
+    return body.length > 1 && MERMAID_TYPES.test(body[0]) ? [text.trim()] : [];
+  }
+  async function insertMermaid(blocks) {
+    const c = collab();
+    if (!c || !c.insertMermaid) { toast('図の準備ができていません', [], 'warn'); return false; }
+    let ok = 0;
+    const errors = [];
+    for (const b of blocks) {
+      let r;
+      try { r = await c.insertMermaid(b); } catch (e) { r = { ok: false, error: e.message }; }
+      if (r && r.ok) ok++; else errors.push((r && r.error) || 'error');
+    }
+    if (ok) toast(`Mermaid から図を ${ok} つ置きました（Ctrl+Z で戻せます）` + (errors.length ? `。${errors.length} つは図にできませんでした` : ''));
+    else toast('Mermaid を図にできませんでした（' + (errors[0] === 'not_editable' ? 'いまは編集できません' : errors[0]) + '）', [], 'warn', 10000);
+    return ok > 0;
+  }
+  if (!view) $('mermaidBtn').hidden = false;
+  const mermaidFound = () => {
+    const n = mermaidBlocks($('mermaidText').value).length;
+    $('mermaidInsert').disabled = !n;
+    $('mermaidFound').textContent = !$('mermaidText').value.trim() ? ''
+      : n ? `Mermaid の図が ${n} つ見つかりました${n >= MERMAID_MAX_BLOCKS ? `（一度に ${MERMAID_MAX_BLOCKS} つまで）` : ''}`
+      : 'Mermaid の図が見つかりません（```mermaid のブロック、または flowchart などで始まる文）';
+  };
+  $('mermaidBtn').onclick = () => { mermaidFound(); $('mermaidDialog').showModal(); $('mermaidText').focus(); };
+  $('mermaidText').addEventListener('input', mermaidFound);
+  $('mermaidInsert').onclick = async () => {
+    const blocks = mermaidBlocks($('mermaidText').value);
+    if (!blocks.length) return;
+    $('mermaidInsert').disabled = true;
+    try {
+      if (await insertMermaid(blocks)) { $('mermaidDialog').close(); $('mermaidText').value = ''; }
+    } finally { mermaidFound(); }
+  };
+
   // A long text pasted into the request box (a summary copied from Copilot
   // Notebooks, a few pages of a document) becomes a text attachment, however
   // long a request may be (AI_PROMPT_MAX_CHARS): it is read as data, used for
@@ -977,6 +1029,11 @@
     const files = e.clipboardData && e.clipboardData.files;
     if (files && files.length) { e.preventDefault(); addAiFiles(files); return; }
     const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+    // a Mermaid diagram in it can also be drawn right away, without the AI
+    const blocks = view ? [] : mermaidBlocks(text);
+    if (blocks.length) {
+      toast(`貼り付けた文章に Mermaid の図が ${blocks.length} つあります`, [['AI を使わずに図にする', () => insertMermaid(blocks)]], '', 15000);
+    }
     if (text.length < LONG_PASTE_CHARS) return;
     e.preventDefault();
     const name = ++pastedCount === 1 ? '貼り付けた文章.md' : `貼り付けた文章-${pastedCount}.md`;
