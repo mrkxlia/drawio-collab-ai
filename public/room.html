@@ -16,6 +16,7 @@
   <button id="aiBtn" type="button" aria-expanded="false" hidden>AI</button>
   <button id="historyBtn" type="button" aria-expanded="false">履歴</button>
   <button id="tidy" type="button" hidden title="線が図形や他の線と重ならないように引き直します。選択した線だけ、選択がなければページの線すべて（Ctrl+Z で戻せます）">線を整える</button>
+  <button id="mermaidBtn" type="button" hidden title="Mermaid の図（Copilot などのまとめに入っている ```mermaid のブロック）を、編集できる図形にして置きます。AI は使いません">Mermaid から図</button>
   <button id="openFile" type="button" hidden title="端末の .drawio ファイルの内容で、この部屋の図を置き換えます（Ctrl+Z で戻せます）">.drawio を開く</button>
   <input id="openFileInput" type="file" accept=".drawio,.xml,application/xml" hidden>
   <button id="export" type="button">.drawio をダウンロード</button>
@@ -117,6 +118,19 @@
     </div>
     <p class="hint" id="shareHint"></p>
     <button value="close">閉じる</button>
+  </form>
+</dialog>
+<dialog id="mermaidDialog">
+  <form method="dialog">
+    <h2>Mermaid から図を作る</h2>
+    <p class="hint">Mermaid の文、または Copilot などのまとめをそのまま貼ってください。まとめの中の <code>```mermaid</code> のブロックを探して、編集できる図形にします（AI は使いません。Ctrl+Z で戻せます）。</p>
+    <textarea id="mermaidText" rows="10" maxlength="100000" spellcheck="false"
+      placeholder="flowchart LR&#10;  user[利用者] --> alb[ALB]&#10;  alb --> ec2a[EC2 a] &amp; ec2c[EC2 c]&#10;  ec2a &amp; ec2c --> rds[(RDS)]"></textarea>
+    <p class="hint" id="mermaidFound"></p>
+    <div class="row">
+      <button value="cancel" formnovalidate>やめる</button>
+      <button type="button" id="mermaidInsert" class="primary" disabled>図にする</button>
+    </div>
   </form>
 </dialog>
 <div id="toasts" role="status" aria-live="polite"></div>
