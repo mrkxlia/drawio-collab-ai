@@ -1,0 +1,32 @@
+# 依存の更新 PR を毎週作る。新しい版は公開から 14 日待つ（ADR 0015、docs/UPGRADE.md 3 章）。
+# 脆弱性の修正（Dependabot security updates）は待たずに来る。
+# draw.io 本体（DRAWIO_VERSION）は対象外：.github/workflows/check-updates.yml と
+# npm run upgrade-drawio で扱う。
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      aws-sdk:
+        patterns: ["@aws-sdk/*"]
+      anthropic-sdk:
+        patterns: ["@anthropic-ai/*"]
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
