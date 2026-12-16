@@ -25,7 +25,12 @@ npm run check-updates -- --json  # 同じ内容を JSON で（定期実行・通
 0 9 * * 1  cd /path/to/drawio-collab-poc && npm run -s check-updates > /tmp/check-updates.txt || mail -s "drawio-collab: 更新あり" admin@example.com < /tmp/check-updates.txt
 ```
 
-GitHub に push するようになったら、Dependabot（npm と Docker）を有効にし、上の確認を GitHub Actions の定期実行に置き換えるのが楽です（未実施）。
+GitHub では次の 2 つが自動で動きます。
+
+- `.github/workflows/check-updates.yml`：毎週月曜 9:00（日本時間）に `npm run check-updates` を流し、終了コードが `2`（セキュリティ対応が必要）のときだけ失敗します。失敗すると GitHub から通知が届きます。一覧は実行結果の Summary に出ます。Actions 画面の「Run workflow」で今すぐ流すこともできます
+- `.github/dependabot.yml`：npm・Docker の土台イメージ・GitHub Actions の更新 PR を毎週作ります。新しい版は公開から 14 日待ちます（3 章）。draw.io 本体は対象外なので、上の確認で気づいたら 2 章の手順で上げます
+
+脆弱性の修正 PR を待たずに受け取るには、リポジトリの Settings → Code security で Dependabot alerts と Dependabot security updates を有効にします（リポジトリの持ち主の操作）。
 
 ## 2. draw.io を上げる
 

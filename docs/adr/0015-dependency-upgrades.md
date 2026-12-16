@@ -43,3 +43,7 @@
 `npm run check-updates` が、使っていた v32.8.0 に該当する勧告 GHSA-4q7r-4c32-hxqp（high、v32.8.2 以下。埋め込みモードで、どのサイトからもサインイン中の利用者のストレージのアクセストークンを盗める）を示した。セキュリティ修正なので 2 週間待たずに `npm run upgrade-drawio -- v32.8.3` で上げた（全テスト合格〈単体テスト、00-drawio-api、E2E 84 件〉、図形カタログの増減なし）。この PoC は draw.io のストレージ連携（Google Drive など）を使わないので、実際の影響は小さいと見ている（確信度：中）。
 
 1 回目の実行は、単体テストの一時フォルダの削除がたまたま失敗して止まり、元の版に自動で戻った（`limits.test.mjs`。削除を再試行するようにした）。
+
+## 追記（2026-12-16）：GitHub に置いたので Dependabot と定期確認を入れた
+
+リポジトリを GitHub（mrkxlia/drawio-collab-ai）に置いたので、「検討した他の案」で見送った Dependabot を入れた（`.github/dependabot.yml`。npm・Docker・GitHub Actions、週 1 回、公開から 14 日待つ）。`npm run check-updates` も GitHub Actions の週 1 回の定期実行にした（`.github/workflows/check-updates.yml`）。セキュリティ対応が必要なとき（終了コード 2）だけ失敗させ、通知で気づけるようにした。ただの新しい版で毎週失敗すると通知に慣れてしまうため。draw.io 本体は Dependabot の対象外のままで、`upgrade-drawio` で上げる。定期実行は走るようになったが、落ちたときに直す担い手の問題は残る（[0028](0028-recheck-2026-12-16.md)）。

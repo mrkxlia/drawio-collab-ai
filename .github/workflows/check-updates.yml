@@ -1,0 +1,38 @@
+name: check-updates
+
+# 毎週月曜 9:00（日本時間）に npm run check-updates を流す。
+# 今の draw.io に該当するセキュリティ勧告、または npm audit の脆弱性があると失敗し、
+# GitHub の通知（失敗したワークフローのメール）で気づける。ただの新しい版では失敗しない。
+on:
+  schedule:
+    - cron: '0 0 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run fetch-drawio
+      - name: npm run check-updates
+        env:
+          GITHUB_TOKEN: ${{ github.token }}   # GitHub API の回数上限を上げるだけ（公開情報の取得）
+        run: |
+          set +e
+          npm run -s check-updates | tee check-updates.txt
+          code=${PIPESTATUS[0]}
+          { echo '```'; cat check-updates.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          case "$code" in
+            0|1) exit 0 ;;
+            2) echo "::error::セキュリティ対応が必要です（上の一覧。docs/UPGRADE.md）"; exit 1 ;;
+            *) echo "::warning::一部を確認できませんでした（終了コード $code）"; exit 0 ;;
+          esac
