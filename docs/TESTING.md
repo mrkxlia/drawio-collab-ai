@@ -8,7 +8,11 @@ npm run test:scale                 # 大人数テスト（11-scale）だけを�
 npm run test:unit                  # サーバー（部屋・保存・リンク・ALB・容量・終了）と AI 部分と版の一致の単体テスト（モデルは呼ばない）
 ```
 
-GitHub Actions（`.github/workflows/unit.yml`）は push と PR のたびに `npm run fetch-drawio` のあと `npm run test:unit` を流します。E2E（`npm test`）はブラウザと時間が要るので CI では流しません。
+GitHub Actions は push と PR のたびに次を流します。
+
+- `unit.yml`：`npm run fetch-drawio` のあと `npm run test:unit`
+- `e2e.yml` の `e2e`：`npx playwright test`（`npm test` と同じ。11-scale は含みません）。ランナーに入っている Google Chrome を使います。落ちたときはテストの報告と画面の記録が成果物 `e2e-report` に残ります
+- `e2e.yml` の `shapes`：`npm run build-shapes` で AI の図形カタログを作り直し、`server/ai/shapes.json` と違えば落ちます。draw.io の版を上げたのに作り直していないときに気づけます。作り直したものは成果物 `shapes-json` に残ります
 
 `npm test` は 11-scale を含みません。8 ブラウザを同時に開くため、メモリ 8GB の機械では他のテストに続けて流すとメモリが足りなくなるからです。`E2E_SCALE=1 npm test` で全部まとめて流すこともできます（メモリに余裕がある機械向け）。
 
