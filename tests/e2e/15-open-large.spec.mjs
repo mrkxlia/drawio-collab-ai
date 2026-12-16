@@ -59,7 +59,9 @@ test('a large page can be used before it is drawn, and ends up as draw.io draws 
   await expectConverged([A, B]);
 
   // edits while the rest is being drawn: own, remote, deletion of undrawn shapes
-  const C = await openUser(browser, room, 'carol');
+  // drawing in steps is held back for carol: how much is left when she starts
+  // editing must not depend on how fast the machine is
+  const C = await openUser(browser, room, 'carol', { init: () => { window.__collabLazyHold = true; } });
   const early = await C.frame.evaluate(() => {
     const g = window.__collab.ui.editor.graph, left = window.__collab.lazy.waiting;
     g.model.setValue(g.model.getCell('b149'), 'renamed early');
@@ -70,6 +72,9 @@ test('a large page can be used before it is drawn, and ends up as draw.io draws 
   });
   expect(early).toBeGreaterThan(0);
   await inGraph(A, (ui, g) => { g.model.setValue(g.model.getCell('b146'), 'from alice'); g.removeCells([g.model.getCell('b145')]); });
+  await expect.poll(() => inGraph(C, (ui, g) => g.model.getCell('b146').value)).toBe('from alice');
+  expect(await waiting(C)).toBeGreaterThan(0); // alice's edit came while the rest was undrawn
+  await C.frame.evaluate(() => { window.__collabLazyHold = false; });
   await allDrawn(C);
   await expectConverged([A, B, C]);
   await sameAsDrawio(C);
@@ -100,10 +105,16 @@ test('exporting at once contains every shape; changing pages; zooming and scroll
   expect(svg.left).toBe(0);
   expect(svg.icons).toBeGreaterThanOrEqual(150);
 
-  // page 2 and back, twice, without waiting
-  await inGraph(A, ui => { for (const i of [0, 1, 0]) ui.selectPage(ui.pages[i]); });
-  expect(await waiting(A)).toBeGreaterThan(0);
-  await inGraph(A, (ui, g) => { g.zoomTo(1); g.container.scrollLeft += 500; });
+  // page 2 and back, twice, without waiting; then zooming and scrolling while the
+  // rest is drawn. Counted in the same call: a fast machine draws the rest before
+  // the next call from the test arrives.
+  const left = await inGraph(A, (ui, g) => {
+    for (const i of [0, 1, 0]) ui.selectPage(ui.pages[i]);
+    const n = window.__collab.lazy.waiting;
+    g.zoomTo(1); g.container.scrollLeft += 500;
+    return n;
+  });
+  expect(left).toBeGreaterThan(0);
   await allDrawn(A);
   await sameAsDrawio(A);
   await inGraph(A, ui => ui.selectPage(ui.pages[1]));
