@@ -73,7 +73,7 @@ Docker で動かして、外部に公開できます。ただし、**8080 番ポ
 
 共有リンク方式（`ACCESS_MODE=link`）だけでは足りません。入口の画面に届く人は誰でも新しい部屋を作れ、そこで AI を使えるため、**AI の料金を他人に使われます**（1 日の上限は既定で全体 $10）。
 
-Caddy を使った設定例は [docs/DEPLOY.md](docs/DEPLOY.md#外部に公開する) にあります。
+Caddy を使った設定例は [docs/DEPLOY.md](docs/DEPLOY.md#外部に公開する) にあります。AWS なら、ALB（HTTPS）＋Cognito のログイン＋ECS Fargate＋S3 を 1 つの CloudFormation スタックで作れます（[docs/DEPLOY.md](docs/DEPLOY.md#aws-に一式で配備するcloudformation)）。
 
 ## 文書
 

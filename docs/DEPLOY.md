@@ -107,9 +107,64 @@ docker compose up -d --build        # docker-compose.yml。データは名前付
 
 確かめたこと（2026-12-07、この PC、`localhost` と Caddy の自己署名の証明書）：パスワードなしでは画面・部屋の作成・WebSocket がすべて 401。パスワードありで、3 人（編集 2・閲覧 1）の同期と AI の応答（テスト用のモデル）が HTTPS 越しに動いた。本物のドメイン名と証明書では未確認。
 
+## AWS に一式で配備する（CloudFormation）
+
+`deploy/aws/drawio-collab.yaml` は、下の「ECS Fargate」の推しの構成を 1 つのスタックにしたものです：**ALB（HTTPS）＋Cognito のログイン → ECS Fargate（1 タスク）→ S3**。ALB の署名付きヘッダーの検証（`TRUST_ALB_HEADERS=1`・`ALB_ARN`）、共有リンク（`ACCESS_MODE=link`、鍵は Secrets Manager で自動生成）、配備で 2 つ同時に動かさない設定（最小 0%・最大 100%、登録解除の遅延 10 秒）、Bedrock の権限まで入っています。
+
+テンプレートは cfn-lint で確かめていますが（CI でも）、**このテンプレートそのままで AWS に配備して確かめたことはまだありません**。各部品の設定は、2026-12-06 と 2026-12-15 に手で作って確かめた構成（末尾の「実地の確認」）に合わせています。
+
+用意するもの：
+
+- VPC とサブネット（ALB 用に 2 つ以上の AZ。タスク用は、NAT ゲートウェイか VPC エンドポイントのあるプライベートサブネット、または公開サブネット＋`AssignPublicIp=ENABLED`）
+- 利用者が開くホスト名（例 `drawio.example.com`）と、その ACM 証明書（同じリージョン。[ADR 0017](adr/0017-https.md)）
+- Bedrock を使うなら、そのモデルの利用申請（アカウント側）
+
+手順：
+
+```bash
+# 1. イメージを ECR に置く（下の「1. イメージ」と同じ）
+aws ecr create-repository --repository-name drawio-collab
+docker build -t <ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/drawio-collab:v1 .
+aws ecr get-login-password | docker login --username AWS --password-stdin <ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com
+docker push <ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/drawio-collab:v1
+
+# 2. スタックを作る
+aws cloudformation deploy --stack-name drawio-collab \
+  --template-file deploy/aws/drawio-collab.yaml --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+    VpcId=vpc-... AlbSubnetIds=subnet-a,subnet-c TaskSubnetIds=subnet-x,subnet-y \
+    DomainName=drawio.example.com CertificateArn=arn:aws:acm:... \
+    CognitoDomainPrefix=example-drawio \
+    ImageUri=<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/drawio-collab:v1
+
+# 3. 出力の AlbDnsName に、DomainName を向ける（CNAME か Route 53 のエイリアス）
+aws cloudformation describe-stacks --stack-name drawio-collab --query 'Stacks[0].Outputs'
+
+# 4. 使う人を足す（自分で登録はできない設定。表示名は name）
+aws cognito-idp admin-create-user --user-pool-id <UserPoolId> \
+  --username alice@example.com --user-attributes Name=email,Value=alice@example.com Name=email_verified,Value=true Name=name,Value=山田花子
+```
+
+新しいイメージを配備するときは、タグを変えて `ImageUri` だけを変えて 2. をやり直します（古いタスクを止めてから新しいタスクが起動し、約 1 分半止まります）。
+
+主なパラメーター：
+
+| パラメーター | 既定 | 意味 |
+|---|---|---|
+| `AllowedCidr` | `0.0.0.0/0` | ALB に届く範囲。会社の出口のアドレスに絞れます（ログインはどちらでも要る） |
+| `AlbScheme` | `internet-facing` | 社内からだけなら `internal` |
+| `OfficeConverter` | `true` | Office の変換コンテナ（Gotenberg）を同じタスクに入れる。`false` なら `TaskCpu=1024`・`TaskMemory=2048` でよい |
+| `AiProvider` | `bedrock` | `off` で AI なし（Bedrock の権限も付かない） |
+| `BedrockModelId` / `BedrockFoundationModelId` | `jp.anthropic.claude-sonnet-4-6` / `anthropic.claude-sonnet-4-6` | 推論プロファイルと、その行き先のモデル（両方の権限が要る） |
+| `SessionTimeoutSeconds` | 43200（12 時間） | ALB のログインの有効期間 |
+
+Entra ID の社員アカウントで入るには、作られたユーザープールに Entra ID を IdP（SAML か OIDC）として足し、アプリクライアントの「サポートする IdP」にそれを加えます（テンプレートには入れていません。テナントごとに値が違うため）。
+
+入れていないもの：`DATA_DIR` の永続化（EFS。下の「5.」のとおり未決定で、今はタスクのディスク）、WAF、独自ドメインの DNS レコード、VPC そのもの。S3 のバケットはスタックを消しても残ります（図を消さないため）。
+
 ## ECS Fargate
 
-ひな形：`deploy/ecs/task-definition.json`（タスク定義）、`deploy/ecs/task-role-policy.json`（タスクロールの権限）。`<ACCOUNT_ID>` などを置き換えて使う。タスク定義には、Office の変換コンテナ（Gotenberg）を同じタスクのサイドカーとして入れてある（アプリからは `http://127.0.0.1:3000`、`essential: false` なので落ちてもアプリは動き続ける）。そのぶんタスクは 2 vCPU・4GB にしてある（変換コンテナを使わないなら外して 1 vCPU・2GB に）。
+一式を CloudFormation で作るなら上の節。部品ごとに作るときのひな形：`deploy/ecs/task-definition.json`（タスク定義）、`deploy/ecs/task-role-policy.json`（タスクロールの権限）。`<ACCOUNT_ID>` などを置き換えて使う。タスク定義には、Office の変換コンテナ（Gotenberg）を同じタスクのサイドカーとして入れてある（アプリからは `http://127.0.0.1:3000`、`essential: false` なので落ちてもアプリは動き続ける）。そのぶんタスクは 2 vCPU・4GB にしてある（変換コンテナを使わないなら外して 1 vCPU・2GB に）。
 
 ### 1. イメージ
 
