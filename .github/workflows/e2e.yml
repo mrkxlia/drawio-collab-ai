@@ -1,0 +1,62 @@
+name: e2e
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # ブラウザでの同期・AI・アクセス制御のテスト（npm test と同じ。11-scale は含まない）
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22   # Dockerfile の node:22-alpine と揃える
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run fetch-drawio
+      # ubuntu-latest には Google Chrome が入っているので、既定（channel: chrome）のまま流す
+      - run: npx playwright test
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-report
+          path: |
+            test-report/
+            test-results/
+          retention-days: 7
+
+  # AI の図形カタログ（server/ai/shapes.json）が DRAWIO_VERSION の draw.io と合っているか。
+  # draw.io の版を上げたのに作り直していないと落ちる。作り直した shapes.json は成果物に残す
+  shapes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run fetch-drawio
+      - run: cp server/ai/shapes.json "$RUNNER_TEMP/shapes-committed.json"
+      - run: npm run build-shapes
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shapes-json
+          path: server/ai/shapes.json
+          retention-days: 7
+      # 作り直した日付（built）は比べない。違いは図形ごとに 1 行ずつ出る（+ 追加、- なくなった、~ 変わった）
+      - name: shapes.json が作り直したものと同じか
+        run: |
+          if ! node scripts/diff-shapes.mjs "$RUNNER_TEMP/shapes-committed.json" server/ai/shapes.json; then
+            echo "::error::server/ai/shapes.json が draw.io $(cat DRAWIO_VERSION) から作り直したものと違います。npm run build-shapes で作り直してください（作り直したものは成果物 shapes-json にあります）"
+            exit 1
+          fi
