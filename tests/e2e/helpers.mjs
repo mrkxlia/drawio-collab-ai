@@ -6,8 +6,9 @@ export function uniqueRoom(prefix) {
 }
 
 // Each user = separate browser context (separate cookies/storage, like separate people).
-export async function openUser(browser, room, name, { view = false, waitOnline = true } = {}) {
+export async function openUser(browser, room, name, { view = false, waitOnline = true, init = null } = {}) {
   const context = await browser.newContext();
+  if (init) await context.addInitScript(init); // runs in every frame, the draw.io frame too
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
