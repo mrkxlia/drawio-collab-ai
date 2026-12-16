@@ -8,6 +8,8 @@ npm run test:scale                 # 大人数テスト（11-scale）だけを�
 npm run test:unit                  # サーバー（部屋・保存・リンク・ALB・容量・終了）と AI 部分と版の一致の単体テスト（モデルは呼ばない）
 ```
 
+GitHub Actions（`.github/workflows/unit.yml`）は push と PR のたびに `npm run fetch-drawio` のあと `npm run test:unit` を流します。E2E（`npm test`）はブラウザと時間が要るので CI では流しません。
+
 `npm test` は 11-scale を含みません。8 ブラウザを同時に開くため、メモリ 8GB の機械では他のテストに続けて流すとメモリが足りなくなるからです。`E2E_SCALE=1 npm test` で全部まとめて流すこともできます（メモリに余裕がある機械向け）。
 
 テストはサーバーを自動で 2 つ起動します（ポート 8090＝公開モード、`test-data/` に保存／8092＝リンク限定モード、`test-data-link/`）。1 人 = 1 ブラウザコンテキスト（Cookie・ストレージが別）で、実際に別の人が開いている状態を再現します。
