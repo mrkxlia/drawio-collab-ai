@@ -99,6 +99,9 @@
       timer = null;
       if (!waiting.size) return;
       if (graph.isMouseDown) return schedule(100); // not in the middle of a drag
+      // tests only (tests/e2e/15-open-large): keeps the rest undrawn until set back,
+      // so that "edits while the rest is being drawn" does not depend on the machine's speed
+      if (window.__collabLazyHold) return schedule(50);
       advance();
       if (waiting.size) schedule(5); else settle();
     }
