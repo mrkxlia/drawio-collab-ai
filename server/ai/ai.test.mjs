@@ -669,7 +669,12 @@ test('GPT and Gemini presets; simpler tool schemas for Gemini', async () => {
   assert.throws(() => createOpenAiProvider({}, { preset: 'gemini' }), /AI_PROVIDER=gemini needs AI_MODEL/);
 });
 
-test('a model call that does not answer stops after AI_TIMEOUT_SEC', async () => {
+test('a model call that does not answer stops after AI_TIMEOUT_SEC', async (t) => {
+  // AbortSignal.timeout のタイマーはプロセスを生かさない（unref）。サーバーなら待ち受けが
+  // プロセスを生かすが、このテストだけでは何も残らず、タイムアウト前にテストのプロセスが
+  // 終わってしまう（以降のテストも cancelled になる）。テストの間だけ生かしておく。
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
   const hang = (url, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
   const o = createOpenAiProvider({ AI_BASE_URL: 'http://x', AI_MODEL: 'm', AI_TIMEOUT_SEC: '0.2' }, { fetchImpl: hang });
   const t0 = Date.now();

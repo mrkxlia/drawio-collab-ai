@@ -1,0 +1,23 @@
+name: unit
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22   # Dockerfile の node:22-alpine と揃える
+          cache: npm
+      - run: npm ci --ignore-scripts
+      # 版の一致テストと静的配信のテストが draw.io 本体（DRAWIO_VERSION の版）を読む
+      - run: npm run fetch-drawio
+      - run: npm run test:unit
