@@ -1,0 +1,24 @@
+name: deploy-lint
+
+# deploy/aws の CloudFormation テンプレートを cfn-lint で確かめる（AWS には何も作らない）
+on:
+  push:
+    branches: [master]
+    paths: ['deploy/**', '.github/workflows/deploy-lint.yml']
+  pull_request:
+    paths: ['deploy/**', '.github/workflows/deploy-lint.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  cfn-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install cfn-lint
+      - run: cfn-lint deploy/aws/*.yaml

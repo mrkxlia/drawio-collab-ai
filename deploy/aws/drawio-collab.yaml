@@ -1,0 +1,412 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  drawio-collab-ai on AWS: ALB (HTTPS) + Cognito login -> ECS Fargate (1 task) -> S3.
+  The recommended setup of docs/DEPLOY.md, as one stack. See "AWS に一式で配備する" there.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Network }
+        Parameters: [VpcId, AlbSubnetIds, TaskSubnetIds, AssignPublicIp, AlbScheme, AllowedCidr]
+      - Label: { default: Address and login }
+        Parameters: [DomainName, CertificateArn, CognitoDomainPrefix, SessionTimeoutSeconds]
+      - Label: { default: App }
+        Parameters: [ImageUri, TaskCpu, TaskMemory, OfficeConverter]
+      - Label: { default: AI }
+        Parameters: [AiProvider, BedrockModelId, BedrockFoundationModelId, AiJpyPerUsd]
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  AlbSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets for the ALB, in 2 or more AZs (public subnets for an internet-facing ALB)
+  TaskSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      Subnets for the task. Private subnets need a NAT gateway or VPC endpoints
+      (ECR, S3, Logs, Secrets Manager, Bedrock). Public subnets need AssignPublicIp=ENABLED.
+  AssignPublicIp:
+    Type: String
+    AllowedValues: [DISABLED, ENABLED]
+    Default: DISABLED
+  AlbScheme:
+    Type: String
+    AllowedValues: [internet-facing, internal]
+    Default: internet-facing
+  AllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Who can reach the ALB (e.g. the office's address range). Login is required either way.
+  DomainName:
+    Type: String
+    Description: Host name people open, e.g. drawio.example.com (point it at the ALB after the stack is created)
+    AllowedPattern: '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+  CertificateArn:
+    Type: String
+    Description: ACM certificate for DomainName (in this region)
+    AllowedPattern: '^arn:aws[a-z-]*:acm:.+'
+  CognitoDomainPrefix:
+    Type: String
+    Description: Prefix of the Cognito login page, unique in the region (https://<prefix>.auth.<region>.amazoncognito.com)
+    AllowedPattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+  SessionTimeoutSeconds:
+    Type: Number
+    Default: 43200
+    MinValue: 300
+    Description: How long a login lasts at the ALB (12 hours by default)
+  ImageUri:
+    Type: String
+    Description: The app's image, e.g. 123456789012.dkr.ecr.ap-northeast-1.amazonaws.com/drawio-collab:v1
+  TaskCpu:
+    Type: String
+    AllowedValues: ['1024', '2048', '4096']
+    Default: '2048'
+  TaskMemory:
+    Type: String
+    AllowedValues: ['2048', '4096', '8192']
+    Default: '4096'
+    Description: 4096 with the Office converter, 2048 without it
+  OfficeConverter:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+    Description: Run the Office-to-PDF converter (Gotenberg) beside the app, so the AI can see slides as images
+  AiProvider:
+    Type: String
+    AllowedValues: [bedrock, 'off']
+    Default: bedrock
+  BedrockModelId:
+    Type: String
+    Default: jp.anthropic.claude-sonnet-4-6
+    Description: Model or inference profile (AI_MODEL)
+  BedrockFoundationModelId:
+    Type: String
+    Default: anthropic.claude-sonnet-4-6
+    Description: The foundation model behind BedrockModelId (an inference profile needs both permissions)
+  AiJpyPerUsd:
+    Type: String
+    Default: '155'
+    Description: Yen per dollar for the price shown with each AI request
+
+Conditions:
+  WithAi: !Equals [!Ref AiProvider, bedrock]
+  WithOffice: !Equals [!Ref OfficeConverter, 'true']
+
+Resources:
+  # ---------- storage ----------
+  Bucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: old-object-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 90 }
+
+  BucketTlsOnly:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt Bucket.Arn, !Sub '${Bucket.Arn}/*']
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } }
+
+  # The key of the share links (ACCESS_MODE=link). Changing it invalidates every link.
+  RoomSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: drawio-collab ROOM_SECRET (share links)
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 90
+
+  # ---------- login ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true   # no self sign-up: add people, or connect Entra ID (docs/DEPLOY.md)
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Schema:
+        - { Name: email, Required: true, Mutable: true }
+        - { Name: name, Required: false, Mutable: true }   # shown as the user's name in the rooms
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      MfaConfiguration: OPTIONAL
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{ Name: verified_email, Priority: 1 }]
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref UserPool
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      GenerateSecret: true
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs: [!Sub 'https://${DomainName}/oauth2/idpresponse']
+      SupportedIdentityProviders: [COGNITO]
+      PreventUserExistenceErrors: ENABLED
+
+  # ---------- network ----------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: drawio-collab ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref AllowedCidr }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref AllowedCidr }
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: drawio-collab task (only from the ALB)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref AlbSecurityGroup }
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: !Ref AlbScheme
+      Subnets: !Ref AlbSubnetIds
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true' }
+        # 60 s is enough: the server pings each WebSocket every 15 s (docs/DEPLOY.md)
+        - { Key: idle_timeout.timeout_seconds, Value: '60' }
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /healthz
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        # not the default 300 s: ECS waits this long before stopping the old task on each deploy
+        - { Key: deregistration_delay.timeout_seconds, Value: '10' }
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig: { Protocol: HTTPS, Port: '443', StatusCode: HTTP_301 }
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{ CertificateArn: !Ref CertificateArn }]
+      DefaultActions:
+        - Type: authenticate-cognito
+          Order: 1
+          AuthenticateCognitoConfig:
+            UserPoolArn: !GetAtt UserPool.Arn
+            UserPoolClientId: !Ref UserPoolClient
+            UserPoolDomain: !Ref UserPoolDomain
+            OnUnauthenticatedRequest: authenticate
+            Scope: openid email profile
+            SessionTimeout: !Ref SessionTimeoutSeconds
+        - Type: forward
+          Order: 2
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------- app ----------
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - { Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: 'sts:AssumeRole' }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy'
+      Policies:
+        - PolicyName: room-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - { Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: !Ref RoomSecret }
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - { Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: 'sts:AssumeRole' }
+      Policies:
+        - PolicyName: diagrams
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject']
+                Resource: !Sub '${Bucket.Arn}/drawio/*'
+              - Effect: Allow
+                Action: 's3:ListBucket'
+                Resource: !GetAtt Bucket.Arn
+                Condition: { StringLike: { 's3:prefix': 'drawio/*' } }
+        - !If
+          - WithAi
+          - PolicyName: bedrock
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream']
+                  Resource:
+                    - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/${BedrockModelId}'
+                    - !Sub 'arn:${AWS::Partition}:bedrock:*::foundation-model/${BedrockFoundationModelId}'
+          - !Ref AWS::NoValue
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${AWS::StackName}'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform: { OperatingSystemFamily: LINUX, CpuArchitecture: X86_64 }
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: drawio-collab
+          Image: !Ref ImageUri
+          Essential: true
+          PortMappings: [{ ContainerPort: 8080, Protocol: tcp }]
+          StopTimeout: 30
+          Environment:
+            - { Name: PORT, Value: '8080' }
+            - { Name: DATA_DIR, Value: /data }
+            - { Name: TRUST_ALB_HEADERS, Value: '1' }
+            - { Name: ALB_ARN, Value: !Ref LoadBalancer }
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
+            - { Name: ACCESS_MODE, Value: link }
+            - { Name: STORAGE, Value: s3 }
+            - { Name: S3_BUCKET, Value: !Ref Bucket }
+            - { Name: S3_PREFIX, Value: drawio/ }
+            - { Name: AI_PROVIDER, Value: !Ref AiProvider }
+            - !If [WithAi, { Name: AI_MODEL, Value: !Ref BedrockModelId }, !Ref AWS::NoValue]
+            - { Name: AI_JPY_PER_USD, Value: !Ref AiJpyPerUsd }
+            - { Name: AI_AUDIT_STDOUT, Value: '1' }
+            - !If [WithOffice, { Name: AI_OFFICE_CONVERTER_URL, Value: 'http://127.0.0.1:3000' }, !Ref AWS::NoValue]
+          Secrets:
+            - { Name: ROOM_SECRET, ValueFrom: !Ref RoomSecret }
+          HealthCheck:
+            Command: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:8080/healthz || exit 1']
+            Interval: 15
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 20
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: app
+        - !If
+          - WithOffice
+          - Name: office-converter
+            Image: gotenberg/gotenberg:9.9.3
+            Essential: false
+            Command: [gotenberg, '--chromium-disable-routes=true', '--chromium-auto-start=false', '--webhook-disable=true', '--api-timeout=60s']
+            MemoryReservation: 1024
+            LogConfiguration:
+              LogDriver: awslogs
+              Options:
+                awslogs-group: !Ref LogGroup
+                awslogs-region: !Ref AWS::Region
+                awslogs-stream-prefix: office
+          - !Ref AWS::NoValue
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [HttpsListener]
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      LaunchType: FARGATE
+      # one process only (rooms live in its memory); stop the old task before starting the new one
+      DesiredCount: 1
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      HealthCheckGracePeriodSeconds: 60
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref TaskSubnetIds
+          SecurityGroups: [!Ref TaskSecurityGroup]
+          AssignPublicIp: !Ref AssignPublicIp
+      LoadBalancers:
+        - { ContainerName: drawio-collab, ContainerPort: 8080, TargetGroupArn: !Ref TargetGroup }
+
+Outputs:
+  Url:
+    Value: !Sub 'https://${DomainName}/'
+  AlbDnsName:
+    Description: Point DomainName at this (a CNAME, or a Route 53 alias)
+    Value: !GetAtt LoadBalancer.DNSName
+  UserPoolId:
+    Description: Add people with "aws cognito-idp admin-create-user", or connect Entra ID (docs/DEPLOY.md)
+    Value: !Ref UserPool
+  BucketName:
+    Value: !Ref Bucket
+  LogGroupName:
+    Value: !Ref LogGroup
